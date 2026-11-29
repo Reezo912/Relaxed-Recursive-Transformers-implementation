@@ -5,7 +5,7 @@
 [![Tests](https://img.shields.io/badge/tests-82%20unit%20tests-brightgreen.svg)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Language:** **English** | [Español](README.es.md) · **Full write-up & final benchmarks (upcoming):** [reezo912.github.io](https://reezo912.github.io)
+> **Language:** **English** | [Español](README.es.md) · **Full write-up & final benchmarks:** [reezo912.github.io](https://reezo912.github.io)
 
 A GPU-optimized PyTorch + Triton implementation of **Relaxed Recursive Transformers: Effective Parameter Sharing with Layer-wise LoRA** ([Bae et al., 2024, arXiv:2410.20672](https://arxiv.org/abs/2410.20672)), extended with in-place Hugging Face compression (**Qwen3 / Qwen2 / Llama**), a single-16GB-GPU **Strong-to-Weak distillation pipeline** (`Qwen3-1.7B` $\rightarrow$ `1.24B` distilled from `Qwen3-4B int8`), custom **OpenAI Triton** kernels, **Continuous Depth-Wise Batching**, and a zero-dependency live web dashboard.
 
