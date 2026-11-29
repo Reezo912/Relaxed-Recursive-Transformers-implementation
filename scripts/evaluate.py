@@ -317,8 +317,8 @@ def main() -> None:
     print("=" * 96)
     for (tag, p_txt), (_, rep_o, tps_o), (_, rep_r, tps_r) in zip(prompts, res_orig["replies"], res_rrt["replies"]):
         print(f"\n### [{tag}] Prompt: {p_txt}")
-        print(f"--- Original 1.72B ({tps_o:.1f} tok/s) ---\n{rep_o}")
-        print(f"--- RRT 1.20B ({tps_r:.1f} tok/s) ---\n{rep_r}")
+        print(f"--- {orig_b} ({tps_o:.1f} tok/s) ---\n{rep_o}")
+        print(f"--- {rrt_b} ({tps_r:.1f} tok/s) ---\n{rep_r}")
 
     print(f"\n### [LoRA OFF Ablation on 'Tech Explain']\n{ab_rep}")
 

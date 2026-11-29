@@ -35,14 +35,41 @@ from rrt.distill import (
 )
 
 
-def _download_local_shards(dataset_mix: str = "elite") -> dict[str, tuple[list[str], str]]:
+DATASET_MIX_WEIGHTS: dict[str, dict[str, float]] = {
+    "elite": {"fw": 0.45, "chat": 0.25, "cosmo": 0.15, "math": 0.10, "wiki": 0.05},
+    "elite_v2": {
+        "fw": 0.35,       # FineWeb-Edu (broad general web/reading comprehension)
+        "chat": 0.14,     # SmolTalk (moderate English chat, prevents chat overfit)
+        "cosmo": 0.12,    # Cosmopedia-v2 (structured textbooks & explanations)
+        "code": 0.12,     # nvidia/OpenCodeInstruct (verified Python Q&A)
+        "math": 0.09,     # FineMath-4plus (mathematical reasoning)
+        "wiki": 0.08,     # Wikipedia EN (factual encyclopedic prose)
+        "wiki_es": 0.06,  # Wikipedia ES (Spanish encyclopedic prose)
+        "chat_es": 0.04,  # somosnlp/somos-clean-alpaca-es (Spanish instruction chat)
+    },
+}
+
+
+def get_dataset_mix_weights(dataset_mix: str, chat_prob: float = 0.30) -> dict[str, float]:
+    """Return sampling weights for a named dataset mix."""
+    if dataset_mix in DATASET_MIX_WEIGHTS:
+        return dict(DATASET_MIX_WEIGHTS[dataset_mix])
+    if dataset_mix == "basic":
+        return {"fw": max(0.0, 1.0 - chat_prob), "chat": chat_prob}
+    raise ValueError(f"Unsupported dataset_mix: {dataset_mix}")
+
+
+def _download_local_shards(dataset_mix: str = "elite") -> dict[str, tuple[list[str], str | tuple[str, ...]]]:
     """Download local Parquet shards once to HF cache for constant-memory PyArrow streaming.
 
     - ``basic``: FineWeb-Edu + SmolTalk
     - ``elite``: FineWeb-Edu (45%) + SmolTalk (25%) + Cosmopedia-v2 (15%)
                  + FineMath-4plus (10%) + Wikipedia EN (5%)
+    - ``elite_v2``: Balanced multilingual + coding mix: FineWeb-Edu (35%) + SmolTalk (14%)
+                    + Cosmopedia-v2 (12%) + OpenCodeInstruct Python (12%) + FineMath-4plus (9%)
+                    + Wikipedia EN (8%) + Wikipedia ES (6%) + Alpaca-ES chat (4%)
     """
-    sources: dict[str, tuple[list[str], str]] = {
+    sources: dict[str, tuple[list[str], str | tuple[str, ...]]] = {
         "fw": (
             [
                 hf_hub_download(
@@ -65,7 +92,7 @@ def _download_local_shards(dataset_mix: str = "elite") -> dict[str, tuple[list[s
             "messages",
         ),
     }
-    if dataset_mix == "elite":
+    if dataset_mix in ("elite", "elite_v2"):
         sources["cosmo"] = (
             [
                 hf_hub_download(
@@ -96,12 +123,45 @@ def _download_local_shards(dataset_mix: str = "elite") -> dict[str, tuple[list[s
             ],
             "text",
         )
+    if dataset_mix == "elite_v2":
+        sources["code"] = (
+            [
+                hf_hub_download(
+                    repo_id="nvidia/OpenCodeInstruct",
+                    repo_type="dataset",
+                    filename="data/train-00000-of-00050.parquet",
+                )
+            ],
+            ("input", "output"),
+        )
+        sources["wiki_es"] = (
+            [
+                hf_hub_download(
+                    repo_id="wikimedia/wikipedia",
+                    repo_type="dataset",
+                    filename="20231101.es/train-00010-of-00013.parquet",
+                )
+            ],
+            "text",
+        )
+        sources["chat_es"] = (
+            [
+                hf_hub_download(
+                    repo_id="somosnlp/somos-clean-alpaca-es",
+                    repo_type="dataset",
+                    filename="data/train-00000-of-00002-5df85c953f5b3c1c.parquet",
+                )
+            ],
+            "inputs",
+        )
     return sources
 
 
-def _parquet_row_stream(paths: list[str], column: str, seed: int) -> Iterator[object]:
+def _parquet_row_stream(paths: list[str], column: str | tuple[str, ...], seed: int) -> Iterator[object]:
     """Constant-memory infinite iterator over local Parquet shards with row-group shuffling."""
     rng = random.Random(seed)
+    multi = isinstance(column, tuple)
+    cols = list(column) if multi else [column]
     while True:
         order = list(paths)
         rng.shuffle(order)
@@ -110,8 +170,13 @@ def _parquet_row_stream(paths: list[str], column: str, seed: int) -> Iterator[ob
             rg_indices = list(range(pf.num_row_groups))
             rng.shuffle(rg_indices)
             for rg in rg_indices:
-                table = pf.read_row_group(rg, columns=[column])
-                values = table.column(0).to_pylist()
+                table = pf.read_row_group(rg, columns=cols)
+                if multi:
+                    col_lists = [table.column(i).to_pylist() for i in range(len(cols))]
+                    values: list[object] = list(zip(*col_lists))
+                    del col_lists
+                else:
+                    values = table.column(0).to_pylist()
                 del table
                 rng.shuffle(values)
                 for val in values:
@@ -137,6 +202,41 @@ def _format_smoltalk_messages(messages: list[dict], tokenizer: AutoTokenizer) ->
         )
 
 
+def _format_qa_pair(user_text: object, assistant_text: object, tokenizer: AutoTokenizer) -> str:
+    if not isinstance(user_text, str) or not isinstance(assistant_text, str):
+        return ""
+    u = user_text.strip()
+    a = assistant_text.strip()
+    if not u or not a:
+        return ""
+    return _format_smoltalk_messages(
+        [{"role": "user", "content": u}, {"role": "assistant", "content": a}],
+        tokenizer,
+    )
+
+
+def _format_alpaca_inputs(raw: object, tokenizer: AutoTokenizer) -> str:
+    if not isinstance(raw, dict):
+        return ""
+    instr = str(raw.get("1-instruction") or "").strip()
+    inp = str(raw.get("2-input") or "").strip()
+    out = str(raw.get("3-output") or "").strip()
+    if not instr or not out:
+        return ""
+    user_msg = f"{instr}\n\n{inp}" if inp else instr
+    return _format_qa_pair(user_msg, out, tokenizer)
+
+
+def _format_record(raw: object, col_spec: str | tuple[str, ...], tokenizer: AutoTokenizer) -> str:
+    if col_spec == "messages":
+        return _format_smoltalk_messages(raw, tokenizer) if isinstance(raw, list) else ""
+    if col_spec == "inputs":
+        return _format_alpaca_inputs(raw, tokenizer)
+    if isinstance(col_spec, tuple) and len(col_spec) == 2 and isinstance(raw, tuple) and len(raw) == 2:
+        return _format_qa_pair(raw[0], raw[1], tokenizer)
+    return raw if isinstance(raw, str) else ""
+
+
 class PackedStreamLoader:
     """Packs weighted multi-source local Parquet shards into contiguous (B, seq_len) batches."""
 
@@ -144,7 +244,7 @@ class PackedStreamLoader:
         self,
         tokenizer: AutoTokenizer,
         seq_len: int,
-        sources: dict[str, tuple[list[str], str]],
+        sources: dict[str, tuple[list[str], str | tuple[str, ...]]],
         weights: dict[str, float],
         seed: int = 42,
     ) -> None:
@@ -164,11 +264,11 @@ class PackedStreamLoader:
     def _next_chunk_from(self, source: str) -> list[int]:
         buf = self.bufs[source]
         stream = self.iters[source]
-        is_chat = self.cols[source] == "messages"
+        col_spec = self.cols[source]
         while len(buf) < self.seq_len:
             raw = next(stream)
-            text = _format_smoltalk_messages(raw, self.tokenizer) if is_chat else raw
-            if not text or not isinstance(text, str) or not text.strip():
+            text = _format_record(raw, col_spec, self.tokenizer)
+            if not text or not text.strip():
                 continue
             ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
             if ids:
@@ -602,9 +702,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=0, help="If > 0, stop after this many optimizer steps")
     parser.add_argument(
         "--dataset-mix",
-        choices=["elite", "basic"],
-        default="elite",
-        help="elite=45%% FineWeb-Edu + 25%% SmolTalk + 15%% Cosmopedia-v2 + 10%% FineMath-4plus + 5%% Wikipedia; basic=FineWeb-Edu+SmolTalk",
+        choices=["elite_v2", "elite", "basic"],
+        default="elite_v2",
+        help="elite_v2=35%% FineWeb-Edu + 14%% SmolTalk + 12%% Cosmopedia-v2 + 12%% OpenCodeInstruct Python + 9%% FineMath + 8%% Wiki EN + 6%% Wiki ES + 4%% Alpaca-ES; elite=EN-only; basic=FineWeb-Edu+SmolTalk",
     )
     parser.add_argument("--chat-prob", type=float, default=0.30, help="Chat ratio for --dataset-mix basic")
     parser.add_argument("--phase2-frac", type=float, default=0.0, help="Optional final chat-heavy phase fraction")
@@ -673,11 +773,7 @@ def main() -> None:
     print(f"\nLoading tokenizer ({args.model})...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
 
-    mix_weights = (
-        {"fw": 0.45, "chat": 0.25, "cosmo": 0.15, "math": 0.10, "wiki": 0.05}
-        if args.dataset_mix == "elite"
-        else {"fw": max(0.0, 1.0 - args.chat_prob), "chat": args.chat_prob}
-    )
+    mix_weights = get_dataset_mix_weights(args.dataset_mix, chat_prob=args.chat_prob)
     print(f"Preparing local Parquet shards (dataset_mix={args.dataset_mix}: {mix_weights})...", flush=True)
     data_sources = _download_local_shards(args.dataset_mix)
 
@@ -777,8 +873,12 @@ def main() -> None:
         if "embed_tokens" in name or "lm_head" in name:
             param.requires_grad = False
 
+    init_projector_state: dict[str, torch.Tensor] | None = None
     if init_from_ckpt is not None:
-        load_trainable_state(student, init_from_ckpt)
+        init_ckpt_obj = load_trainable_state(student, init_from_ckpt)
+        if isinstance(init_ckpt_obj.get("projector_state"), dict):
+            init_projector_state = init_ckpt_obj["projector_state"]
+        del init_ckpt_obj
 
     use_same_arch_hidden = args.hidden_weight > 0.0 and same_arch
     use_cross_arch_hidden = (
@@ -802,7 +902,25 @@ def main() -> None:
             dtype=torch.bfloat16 if use_bf16_weights else torch.float32,
         )
         proj_mb = sum(p.numel() * p.element_size() for p in hidden_projector.parameters()) / 1e6
-        if not is_resuming:
+        loaded_init_proj = False
+        if not is_resuming and init_projector_state is not None:
+            cur_sd = hidden_projector.state_dict()
+            if (
+                set(init_projector_state.keys()) == set(cur_sd.keys())
+                and all(tuple(init_projector_state[k].shape) == tuple(cur_sd[k].shape) for k in cur_sd)
+            ):
+                hidden_projector.load_state_dict(
+                    {k: v.to(device=device, dtype=cur_sd[k].dtype) for k, v in init_projector_state.items()}
+                )
+                loaded_init_proj = True
+                print(
+                    f"  [DSKD Projector] {student.config.hidden_size}->{teacher.config.hidden_size} across "
+                    f"{len(matched_layer_pairs)} matched layer pairs {matched_layer_pairs} ({proj_mb:.1f} MB training-only) | "
+                    f"loaded trained projector from {init_from_ckpt}",
+                    flush=True,
+                )
+        del init_projector_state
+        if not is_resuming and not loaded_init_proj:
             proj_loader = PackedStreamLoader(
                 tokenizer, seq_len=args.seq_len, sources=data_sources, weights=mix_weights, seed=args.seed + 7777
             )
@@ -824,12 +942,14 @@ def main() -> None:
                 f"ridge-init hid: {p_before:.4f} -> {p_after:.4f}",
                 flush=True,
             )
-        else:
+        elif is_resuming:
             print(
                 f"  [DSKD Projector] {student.config.hidden_size}->{teacher.config.hidden_size} across "
                 f"{len(matched_layer_pairs)} matched layer pairs {matched_layer_pairs} ({proj_mb:.1f} MB training-only)",
                 flush=True,
             )
+    else:
+        del init_projector_state
 
     base_params: list[torch.nn.Parameter] = []
     lora_params: list[torch.nn.Parameter] = []
@@ -922,17 +1042,18 @@ def main() -> None:
             projector=hidden_projector,
         )
 
-    sample_prompts = [
-        "Explain how HTTPS encryption works to a 12-year-old in two short sentences.",
-        "Who discovered penicillin, in what year, and from what organism?",
+    sample_prompts: list[tuple[str, str]] = [
+        ("Q1 HTTPS", "Explain how HTTPS encryption works to a 12-year-old in two short sentences."),
+        ("Q2 Penicillin", "Who discovered penicillin, in what year, and from what organism?"),
+        ("Q3 Python", "Write a concise Python function is_palindrome(s) ignoring spaces and case."),
+        ("Q4 Español", "Explica en dos frases claras qué es la fotosíntesis."),
     ]
     teacher_samples: list[dict[str, str]] = []
     if start_step == 0:
-        t_q1 = chat_sample(teacher, tokenizer, sample_prompts[0], device, max_new_tokens=55)
-        t_q2 = chat_sample(teacher, tokenizer, sample_prompts[1], device, max_new_tokens=55)
-        print(f"  [Teacher Q1] {t_q1}", flush=True)
-        print(f"  [Teacher Q2] {t_q2}", flush=True)
-        teacher_samples = [{"tag": "Q1 HTTPS", "text": t_q1}, {"tag": "Q2 Penicillin", "text": t_q2}]
+        for tag, prompt_txt in sample_prompts:
+            t_ans = chat_sample(teacher, tokenizer, prompt_txt, device, max_new_tokens=60)
+            print(f"  [Teacher {tag}] {t_ans}", flush=True)
+            teacher_samples.append({"tag": tag, "text": t_ans})
 
     metrics_path = out_dir / "metrics.jsonl"
     if not is_resuming and metrics_path.exists():
@@ -1209,16 +1330,19 @@ def main() -> None:
                 mean_kl = 0.5 * (s_wt_kl + s_ch_kl)
                 lora_norms = [m.relative_lora_norm() for m in student.modules() if isinstance(m, SharedWeightLoRALinear)]
                 mean_lora = sum(lora_norms) / len(lora_norms) if lora_norms else 0.0
-                q1 = chat_sample(student, tokenizer, sample_prompts[0], device, max_new_tokens=60)
-                q2 = chat_sample(student, tokenizer, sample_prompts[1], device, max_new_tokens=60)
+                eval_samples: list[dict[str, str]] = []
+                for tag, prompt_txt in sample_prompts:
+                    ans = chat_sample(student, tokenizer, prompt_txt, device, max_new_tokens=60)
+                    eval_samples.append({"tag": tag, "text": ans})
                 print(
                     f"\n>>> [EVAL step {step}] wt_ppl={s_wt_ppl:.2f} (T={t_wt_ppl:.2f}, kl={s_wt_kl:.3f}) | "
                     f"chat_ppl={s_ch_ppl:.2f} (T={t_ch_ppl:.2f}, kl={s_ch_kl:.3f}) | "
                     f"mean_kl={mean_kl:.4f} | lora_rel={mean_lora:.3f}",
                     flush=True,
                 )
-                print(f"    [Q1] {q1}", flush=True)
-                print(f"    [Q2] {q2}\n", flush=True)
+                for item in eval_samples:
+                    print(f"    [{item['tag']}] {item['text']}", flush=True)
+                print("", flush=True)
                 log_metric(
                     {
                         "type": "eval",
@@ -1231,10 +1355,7 @@ def main() -> None:
                         "chat_kl": round(s_ch_kl, 4),
                         "mean_kl": round(mean_kl, 4),
                         "lora_rel": round(mean_lora, 4),
-                        "samples": [
-                            {"tag": "Q1 HTTPS", "text": q1},
-                            {"tag": "Q2 Penicillin", "text": q2},
-                        ],
+                        "samples": eval_samples,
                     }
                 )
 

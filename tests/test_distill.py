@@ -378,3 +378,82 @@ def test_cpu_weight_ema_averages_deduplicated_params_and_restores() -> None:
     assert torch.allclose(m.c, torch.tensor([30.0, 40.0]))
 
 
+def test_elite_v2_dataset_mix_and_multiformat_parquet_loader(tmp_path) -> None:
+    import sys
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import distill as distill_script
+
+    for mix_name in ("basic", "elite", "elite_v2"):
+        w = distill_script.get_dataset_mix_weights(mix_name)
+        assert sum(w.values()) == pytest.approx(1.0, abs=1e-6)
+        assert all(v > 0 for v in w.values())
+    w2 = distill_script.get_dataset_mix_weights("elite_v2")
+    assert {"fw", "chat", "cosmo", "code", "math", "wiki", "wiki_es", "chat_es"} == set(w2.keys())
+
+    class _FakeTokenizer:
+        eos_token_id = 99
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, enable_thinking=False):
+            return "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [1 + (ord(ch) % 50) for ch in text]}
+
+    tok = _FakeTokenizer()
+
+    p_text = tmp_path / "text.parquet"
+    pq.write_table(pa.table({"text": ["hello world from fineweb edu " * 4] * 3}), p_text)
+
+    p_code = tmp_path / "code.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "input": ["Write is_palindrome(s) in Python."] * 3,
+                "output": ["def is_palindrome(s): return s == s[::-1]"] * 3,
+            }
+        ),
+        p_code,
+    )
+
+    p_es = tmp_path / "alpaca_es.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "inputs": [
+                    {
+                        "1-instruction": "Explica qué es la fotosíntesis.",
+                        "2-input": "",
+                        "3-output": "Es el proceso mediante el cual las plantas convierten luz solar en energía química.",
+                    }
+                ]
+                * 3
+            }
+        ),
+        p_es,
+    )
+
+    loader = distill_script.PackedStreamLoader(
+        tokenizer=tok,
+        seq_len=32,
+        sources={
+            "fw": ([str(p_text)], "text"),
+            "code": ([str(p_code)], ("input", "output")),
+            "chat_es": ([str(p_es)], "inputs"),
+        },
+        weights={"fw": 0.34, "code": 0.33, "chat_es": 0.33},
+        seed=123,
+    )
+    batch = loader.next_batch(6)
+    assert batch.shape == (6, 32)
+    assert batch.dtype == torch.long
+    assert (batch >= 1).all() and (batch <= 99).all()
+
+
+

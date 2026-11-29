@@ -13,7 +13,8 @@ export TRITON_DEFAULT_FP_FUSION=1
 echo "=== Stage 1: Qwen3-1.7B self-heal (ASVD + DoRA + uniform r=128 + Forward KL + WSD + CPU-EMA) ==="
 uv run python scripts/distill.py \
   --model Qwen/Qwen3-1.7B \
-  --dataset-mix elite \
+  --dataset-mix elite_v2 \
+  --phase2-frac 0.0 \
   --sharing-strategy middle_sequence \
   --num-recursions 2 \
   --keep-first 3 \
@@ -43,7 +44,8 @@ uv run python scripts/distill.py \
   --init-from checkpoints/qwen3_1.7b_rrt_s1/best.pt \
   --teacher-model Qwen/Qwen3-4B \
   --teacher-int8 \
-  --dataset-mix elite \
+  --dataset-mix elite_v2 \
+  --phase2-frac 0.0 \
   --no-adaptive-rank \
   --dora-scale \
   --kl-type forward \
