@@ -455,5 +455,68 @@ def test_elite_v2_dataset_mix_and_multiformat_parquet_loader(tmp_path) -> None:
     assert batch.dtype == torch.long
     assert (batch >= 1).all() and (batch <= 99).all()
 
+    # Tail validation blocks & leak-free skip_tail_rows holdout
+    p_tail = tmp_path / "tail.parquet"
+    rows = [f"train row {i} " * 8 for i in range(40)] + [f"VALIDATION_TAIL_{i} " * 8 for i in range(10)]
+    pq.write_table(pa.table({"text": rows}), p_tail)
+    val_t = distill_script.build_parquet_tail_validation_blocks(
+        tok, seq_len=32, paths=[str(p_tail)], column="text", num_blocks=4, max_tail_rows=10
+    )
+    assert val_t.shape == (4, 32)
+    stream = distill_script._parquet_row_stream([str(p_tail)], column="text", seed=0, skip_tail_rows=10)
+    seen = [next(stream) for _ in range(40)]
+    assert all("VALIDATION_TAIL_" not in str(s) for s in seen)
 
 
+def test_dashboard_multistage_pipeline_stitching_and_default_compare_none(tmp_path) -> None:
+    import json
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import dashboard as dash
+
+    # Create a 3-stage chain: proj_s1 -> proj_s2_4b -> proj_s2_long
+    def _write_run(name: str, parent: str | None, step_end: int, tok_end: float, el_end: float, kl: float) -> None:
+        rdir = tmp_path / name
+        rdir.mkdir(parents=True, exist_ok=True)
+        with (rdir / "metrics.jsonl").open("w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "meta", "model": f"m_{name}", "teacher_model": "Qwen/Qwen3-4B", "max_hours": 1.0}) + "\n")
+            f.write(json.dumps({"type": "eval", "step": 0, "tokens_m": 0.0, "elapsed_min": 0.0, "wt_ppl": 40.0, "wt_kl": kl + 0.1, "chat_ppl": 8.0, "chat_kl": kl, "mean_kl": kl + 0.05, "lora_rel": 0.51}) + "\n")
+            f.write(json.dumps({"type": "train", "step": step_end, "tokens_m": tok_end, "elapsed_min": el_end, "ce": 2.7, "kl": kl + 0.4, "hid": 0.18, "lr": 5e-5, "tps": 2200.0, "vram_gb": 12.5}) + "\n")
+            f.write(json.dumps({"type": "eval", "step": step_end, "tokens_m": tok_end, "elapsed_min": el_end, "wt_ppl": 35.0, "wt_kl": kl, "chat_ppl": 7.0, "chat_kl": kl - 0.1, "code_ppl": 4.2, "code_kl": kl - 0.2, "es_ppl": 12.1, "es_kl": kl + 0.05, "mean_kl": kl - 0.05, "lora_rel": 0.516}) + "\n")
+        if parent:
+            (tmp_path / f"{name}.log").write_text(
+                f"Inherited RRT architecture from checkpoints/{parent}/best.pt: strategy=middle_sequence\n"
+                "Starting distillation: Hid=DSKDProj(0.25x6), OPD=OFF, CPU-EMA=start@70% (decay=0.97, every=10)\n",
+                encoding="utf-8",
+            )
+
+    _write_run("proj_s1", None, 600, 5.0, 30.0, 1.40)
+    _write_run("proj_s2_4b", "proj_s1", 1500, 12.0, 90.0, 1.10)
+    _write_run("proj_s2_long", "proj_s2_4b", 900, 7.5, 55.0, 1.05)
+
+    runs = dash.discover_runs(tmp_path, tmp_path / "proj_s1", None)
+    pipe = [r for r in runs if r["kind"] == "pipeline" and r.get("stage_ids") == ["proj_s1", "proj_s2_4b", "proj_s2_long"]]
+    assert len(pipe) == 1
+    assert "3 stages" in pipe[0]["label"]
+    assert "~" in pipe[0]["id"]
+
+    by_id = {r["id"]: r for r in runs}
+    stages = [
+        (sid, dash.load_run_jsonl(Path(by_id[sid]["metrics_path"])), dash.parse_log_events(Path(by_id[sid]["log_path"]) if by_id[sid]["log_path"] else None))
+        for sid in pipe[0]["stage_ids"]
+    ]
+    stitched, stitched_ev = dash.stitch_pipeline_chain(stages)
+    assert stitched["meta"]["stage_count"] == 3
+    assert len(stitched["meta"]["stage_boundaries"]) == 2
+    assert stitched["meta"]["stage_boundaries"][0]["label"] == "S2: s2_4b (Qwen3-4B)"
+    assert stitched["meta"]["stage_boundaries"][1]["label"] == "S3: s2_long (Qwen3-4B)"
+    assert stitched_ev["opd_cfg"] == "OFF"
+    assert stitched_ev["hid_cfg"] == "DSKDProj(0.25x6)"
+    assert stitched["train"][-1]["step"] == 600 + 1500 + 900
+    assert stitched["train"][-1]["tokens_m"] == pytest.approx(24.5, abs=1e-3)
+    assert stitched["eval"][-1]["code_kl"] == pytest.approx(0.85, abs=1e-4)
+    assert stitched["eval"][-1]["es_kl"] == pytest.approx(1.10, abs=1e-4)

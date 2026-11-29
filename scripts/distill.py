@@ -157,16 +157,23 @@ def _download_local_shards(dataset_mix: str = "elite") -> dict[str, tuple[list[s
     return sources
 
 
-def _parquet_row_stream(paths: list[str], column: str | tuple[str, ...], seed: int) -> Iterator[object]:
+def _parquet_row_stream(
+    paths: list[str],
+    column: str | tuple[str, ...],
+    seed: int,
+    skip_tail_rows: int = 0,
+) -> Iterator[object]:
     """Constant-memory infinite iterator over local Parquet shards with row-group shuffling."""
     rng = random.Random(seed)
     multi = isinstance(column, tuple)
     cols = list(column) if multi else [column]
+    last_path = paths[-1] if paths else ""
     while True:
         order = list(paths)
         rng.shuffle(order)
         for path in order:
             pf = pq.ParquetFile(path)
+            last_rg = pf.num_row_groups - 1
             rg_indices = list(range(pf.num_row_groups))
             rng.shuffle(rg_indices)
             for rg in rg_indices:
@@ -178,6 +185,9 @@ def _parquet_row_stream(paths: list[str], column: str | tuple[str, ...], seed: i
                 else:
                     values = table.column(0).to_pylist()
                 del table
+                # Hold out tail rows of the final row group when reserved for validation
+                if skip_tail_rows > 0 and path == last_path and rg == last_rg and len(values) > skip_tail_rows * 2:
+                    values = values[:-skip_tail_rows]
                 rng.shuffle(values)
                 for val in values:
                     yield val
@@ -247,14 +257,22 @@ class PackedStreamLoader:
         sources: dict[str, tuple[list[str], str | tuple[str, ...]]],
         weights: dict[str, float],
         seed: int = 42,
+        holdout_sources: set[str] | None = None,
+        holdout_tail_rows: int = 0,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
         self.source_names = [k for k in weights if k in sources and weights[k] > 0.0]
         self.source_weights = [weights[k] for k in self.source_names]
+        holdout = holdout_sources or set()
         self.iters = {
-            name: _parquet_row_stream(sources[name][0], column=sources[name][1], seed=seed + idx * 1000)
+            name: _parquet_row_stream(
+                sources[name][0],
+                column=sources[name][1],
+                seed=seed + idx * 1000,
+                skip_tail_rows=holdout_tail_rows if name in holdout else 0,
+            )
             for idx, name in enumerate(self.source_names)
         }
         self.cols = {name: sources[name][1] for name in self.source_names}
@@ -330,6 +348,101 @@ def build_fixed_validation_blocks(tokenizer: AutoTokenizer, seq_len: int, num_bl
     chat_blocks = [chat_ids[i * seq_len : (i + 1) * seq_len] for i in range(num_blocks - half)]
 
     return torch.tensor(wt_blocks + chat_blocks, dtype=torch.long)
+
+
+def build_parquet_tail_validation_blocks(
+    tokenizer: AutoTokenizer,
+    seq_len: int,
+    paths: list[str],
+    column: str | tuple[str, ...],
+    num_blocks: int = 8,
+    max_tail_rows: int = 200,
+) -> torch.Tensor:
+    """Build deterministic held-out validation blocks from the tail rows of a cached Parquet shard."""
+    eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+    multi = isinstance(column, tuple)
+    cols = list(column) if multi else [column]
+    pf = pq.ParquetFile(paths[-1])
+    token_ids: list[int] = []
+    target_tokens = num_blocks * seq_len
+    rows_remaining = max_tail_rows
+
+    for rg in range(pf.num_row_groups - 1, -1, -1):
+        if len(token_ids) >= target_tokens or rows_remaining <= 0:
+            break
+        table = pf.read_row_group(rg, columns=cols)
+        if multi:
+            col_lists = [table.column(i).to_pylist() for i in range(len(cols))]
+            values: list[object] = list(zip(*col_lists))
+        else:
+            values = table.column(0).to_pylist()
+        take_n = min(len(values), rows_remaining)
+        tail_slice = values[-take_n:]
+        rows_remaining -= take_n
+        for raw in reversed(tail_slice):
+            text = _format_record(raw, column, tokenizer)
+            if not text or not text.strip():
+                continue
+            ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+            if ids:
+                token_ids.extend(ids)
+                token_ids.append(eos_id)
+            if len(token_ids) >= target_tokens:
+                break
+
+    actual_blocks = len(token_ids) // seq_len
+    if actual_blocks == 0:
+        return torch.empty((0, seq_len), dtype=torch.long)
+    blocks = [token_ids[i * seq_len : (i + 1) * seq_len] for i in range(min(num_blocks, actual_blocks))]
+    return torch.tensor(blocks, dtype=torch.long)
+
+
+def build_multidomain_validation_splits(
+    tokenizer: AutoTokenizer,
+    seq_len: int,
+    data_sources: dict[str, tuple[list[str], str | tuple[str, ...]]],
+    num_en_blocks: int = 24,
+    extra_blocks: int = 8,
+    holdout_tail_rows: int = 200,
+) -> dict[str, torch.Tensor]:
+    """Build fixed validation splits: always wt + chat, plus held-out Python code & Spanish when present."""
+    en_blocks = build_fixed_validation_blocks(tokenizer, seq_len=seq_len, num_blocks=num_en_blocks)
+    half = num_en_blocks // 2
+    splits: dict[str, torch.Tensor] = {
+        "wt": en_blocks[:half],
+        "chat": en_blocks[half:],
+    }
+    if "code" in data_sources and extra_blocks > 0:
+        c_paths, c_col = data_sources["code"]
+        code_t = build_parquet_tail_validation_blocks(
+            tokenizer, seq_len, c_paths, c_col, num_blocks=extra_blocks, max_tail_rows=holdout_tail_rows
+        )
+        if len(code_t) > 0:
+            splits["code"] = code_t
+
+    es_parts: list[torch.Tensor] = []
+    has_wiki_es = "wiki_es" in data_sources
+    has_chat_es = "chat_es" in data_sources
+    if (has_wiki_es or has_chat_es) and extra_blocks > 0:
+        n_wiki = extra_blocks // 2 if (has_wiki_es and has_chat_es) else (extra_blocks if has_wiki_es else 0)
+        n_chat = extra_blocks - n_wiki if has_chat_es else 0
+        if n_wiki > 0:
+            w_paths, w_col = data_sources["wiki_es"]
+            wt_es = build_parquet_tail_validation_blocks(
+                tokenizer, seq_len, w_paths, w_col, num_blocks=n_wiki, max_tail_rows=holdout_tail_rows
+            )
+            if len(wt_es) > 0:
+                es_parts.append(wt_es)
+        if n_chat > 0:
+            ce_paths, ce_col = data_sources["chat_es"]
+            ch_es = build_parquet_tail_validation_blocks(
+                tokenizer, seq_len, ce_paths, ce_col, num_blocks=n_chat, max_tail_rows=holdout_tail_rows
+            )
+            if len(ch_es) > 0:
+                es_parts.append(ch_es)
+        if es_parts:
+            splits["es"] = torch.cat(es_parts, dim=0)
+    return splits
 
 
 @torch.no_grad()
@@ -1010,25 +1123,86 @@ def main() -> None:
         prior_elapsed = float(ckpt["elapsed_sec"])
         best_val_kl = float(ckpt.get("best_val_kl", float("inf")))
 
-    print("Building fixed validation split (12 WikiText-2 + 12 SmolTalk test blocks)...", flush=True)
-    val_blocks = build_fixed_validation_blocks(tokenizer, seq_len=args.seq_len, num_blocks=24)
-    wt_val_blocks = val_blocks[:12]
-    chat_val_blocks = val_blocks[12:]
-
-    # Evaluate Teacher baseline and Student step-0 separately on WikiText-2 & SmolTalk
-    t_wt_ce, _, t_wt_ppl = evaluate_student(teacher, teacher, wt_val_blocks, args.batch_size, device, args.chunk_tokens)
-    t_ch_ce, _, t_ch_ppl = evaluate_student(teacher, teacher, chat_val_blocks, args.batch_size, device, args.chunk_tokens)
-    s_wt_ce, s_wt_kl, s_wt_ppl = evaluate_student(student, teacher, wt_val_blocks, args.batch_size, device, args.chunk_tokens)
-    s_ch_ce, s_ch_kl, s_ch_ppl = evaluate_student(student, teacher, chat_val_blocks, args.batch_size, device, args.chunk_tokens)
-    step0_mean_kl = 0.5 * (s_wt_kl + s_ch_kl)
-    print(f"[Teacher {teacher_name} ({t_mode})] wt_ppl={t_wt_ppl:.2f} | chat_ppl={t_ch_ppl:.2f}", flush=True)
-    print(
-        f"[Student step {start_step}] wt_ppl={s_wt_ppl:.2f} (kl={s_wt_kl:.3f}) | "
-        f"chat_ppl={s_ch_ppl:.2f} (kl={s_ch_kl:.3f}) | mean_kl={step0_mean_kl:.4f}",
-        flush=True,
+    holdout_tail_rows = 200
+    val_splits = build_multidomain_validation_splits(
+        tokenizer,
+        seq_len=args.seq_len,
+        data_sources=data_sources,
+        num_en_blocks=24,
+        extra_blocks=8,
+        holdout_tail_rows=holdout_tail_rows,
     )
+    split_desc = " + ".join(f"{len(v)} {k}" for k, v in val_splits.items())
+    print(f"Built fixed validation splits ({split_desc} blocks)...", flush=True)
+
+    def eval_all_domains(eval_student: torch.nn.Module, eval_teacher: torch.nn.Module) -> dict[str, float]:
+        res: dict[str, float] = {}
+        kls: list[float] = []
+        for dom_key, blocks in val_splits.items():
+            _, d_kl, d_ppl = evaluate_student(
+                eval_student, eval_teacher, blocks, args.batch_size, device, args.chunk_tokens
+            )
+            res[f"{dom_key}_kl"] = d_kl
+            res[f"{dom_key}_ppl"] = d_ppl
+            kls.append(d_kl)
+        res["mean_kl"] = sum(kls) / max(len(kls), 1)
+        return res
+
+    def format_eval_summary(m: dict[str, float], t_m: dict[str, float]) -> str:
+        parts = [
+            f"wt_ppl={m['wt_ppl']:.2f} (T={t_m['wt_ppl']:.2f}, kl={m['wt_kl']:.3f})",
+            f"chat_ppl={m['chat_ppl']:.2f} (T={t_m['chat_ppl']:.2f}, kl={m['chat_kl']:.3f})",
+        ]
+        if "code_ppl" in m:
+            parts.append(f"code_ppl={m['code_ppl']:.2f} (T={t_m['code_ppl']:.2f}, kl={m['code_kl']:.3f})")
+        if "es_ppl" in m:
+            parts.append(f"es_ppl={m['es_ppl']:.2f} (T={t_m['es_ppl']:.2f}, kl={m['es_kl']:.3f})")
+        parts.append(f"mean_kl={m['mean_kl']:.4f}")
+        return " | ".join(parts)
+
+    def build_eval_record(
+        step_num: int,
+        tok_seen: int,
+        el_sec: float,
+        m: dict[str, float],
+        lora_rel: float,
+        samples_list: list[dict[str, str]] | None = None,
+    ) -> dict:
+        rec: dict = {
+            "type": "eval",
+            "step": step_num,
+            "tokens_m": round(tok_seen / 1e6, 4),
+            "elapsed_min": round(el_sec / 60.0, 2),
+            "wt_ppl": round(m["wt_ppl"], 4),
+            "wt_kl": round(m["wt_kl"], 4),
+            "chat_ppl": round(m["chat_ppl"], 4),
+            "chat_kl": round(m["chat_kl"], 4),
+            "mean_kl": round(m["mean_kl"], 4),
+            "lora_rel": round(lora_rel, 4),
+        }
+        if "code_ppl" in m:
+            rec["code_ppl"] = round(m["code_ppl"], 4)
+            rec["code_kl"] = round(m["code_kl"], 4)
+        if "es_ppl" in m:
+            rec["es_ppl"] = round(m["es_ppl"], 4)
+            rec["es_kl"] = round(m["es_kl"], 4)
+        if samples_list is not None:
+            rec["samples"] = samples_list
+        return rec
+
+    # Evaluate Teacher baseline and Student step-0 across all active validation domains
+    t_metrics = eval_all_domains(teacher, teacher)
+    s0_metrics = eval_all_domains(student, teacher)
+    step0_mean_kl = s0_metrics["mean_kl"]
+    t_parts = [f"wt_ppl={t_metrics['wt_ppl']:.2f}", f"chat_ppl={t_metrics['chat_ppl']:.2f}"]
+    if "code_ppl" in t_metrics:
+        t_parts.append(f"code_ppl={t_metrics['code_ppl']:.2f}")
+    if "es_ppl" in t_metrics:
+        t_parts.append(f"es_ppl={t_metrics['es_ppl']:.2f}")
+    print(f"[Teacher {teacher_name} ({t_mode})] {' | '.join(t_parts)}", flush=True)
+    print(f"[Student step {start_step}] {format_eval_summary(s0_metrics, t_metrics)}", flush=True)
     if init_from_ckpt is not None and not is_resuming:
-        # Never overwrite best.pt with a checkpoint worse than the Stage-1 starting point
+        # Never overwrite best.pt with a checkpoint worse than the starting point
         best_val_kl = step0_mean_kl
         save_checkpoint(
             best_ckpt,
@@ -1064,48 +1238,46 @@ def main() -> None:
             mf.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     if not is_resuming:
-        log_metric(
-            {
-                "type": "meta",
-                "model": f"{args.model} <- {teacher_name}",
-                "teacher_model": teacher_name,
-                "teacher_int8": args.teacher_int8,
-                "dataset_mix": args.dataset_mix,
-                "kl_type": args.kl_type,
-                "jsd_beta": args.jsd_beta,
-                "lr_schedule": args.lr_schedule,
-                "sharing_strategy": args.sharing_strategy,
-                "num_recursions": args.num_recursions,
-                "keep_first": args.keep_first,
-                "keep_last": args.keep_last,
-                "lora_rank": args.lora_rank,
-                "max_hours": args.max_hours,
-                "max_steps": args.max_steps,
-                "params_str": f"{cvt_summary['total']/1e9:.3f}B ({100.0 * cvt_layers / orig_layers:.1f}% layers)",
-                "teacher_wt_ppl": round(t_wt_ppl, 4),
-                "teacher_chat_ppl": round(t_ch_ppl, 4),
-                "teacher_samples": teacher_samples,
-            }
-        )
+        meta_rec = {
+            "type": "meta",
+            "model": f"{args.model} <- {teacher_name}",
+            "teacher_model": teacher_name,
+            "teacher_int8": args.teacher_int8,
+            "dataset_mix": args.dataset_mix,
+            "kl_type": args.kl_type,
+            "jsd_beta": args.jsd_beta,
+            "lr_schedule": args.lr_schedule,
+            "sharing_strategy": args.sharing_strategy,
+            "num_recursions": args.num_recursions,
+            "keep_first": args.keep_first,
+            "keep_last": args.keep_last,
+            "lora_rank": args.lora_rank,
+            "max_hours": args.max_hours,
+            "max_steps": args.max_steps,
+            "params_str": f"{cvt_summary['total']/1e9:.3f}B ({100.0 * cvt_layers / orig_layers:.1f}% layers)",
+            "teacher_wt_ppl": round(t_metrics["wt_ppl"], 4),
+            "teacher_chat_ppl": round(t_metrics["chat_ppl"], 4),
+            "teacher_samples": teacher_samples,
+        }
+        if "code_ppl" in t_metrics:
+            meta_rec["teacher_code_ppl"] = round(t_metrics["code_ppl"], 4)
+        if "es_ppl" in t_metrics:
+            meta_rec["teacher_es_ppl"] = round(t_metrics["es_ppl"], 4)
+        log_metric(meta_rec)
         init_loras = [m.relative_lora_norm() for m in student.modules() if isinstance(m, SharedWeightLoRALinear)]
-        log_metric(
-            {
-                "type": "eval",
-                "step": start_step,
-                "tokens_m": round(tokens_seen / 1e6, 4),
-                "elapsed_min": round(prior_elapsed / 60.0, 2),
-                "wt_ppl": round(s_wt_ppl, 4),
-                "wt_kl": round(s_wt_kl, 4),
-                "chat_ppl": round(s_ch_ppl, 4),
-                "chat_kl": round(s_ch_kl, 4),
-                "mean_kl": round(0.5 * (s_wt_kl + s_ch_kl), 4),
-                "lora_rel": round(sum(init_loras) / len(init_loras), 4) if init_loras else 0.0,
-            }
-        )
+        init_lora_rel = sum(init_loras) / len(init_loras) if init_loras else 0.0
+        log_metric(build_eval_record(start_step, tokens_seen, prior_elapsed, s0_metrics, init_lora_rel))
 
     data_seed = args.seed + start_step + (10000 if init_from_ckpt is not None else 0)
+    holdout_srcs = {k for k in ("code", "wiki_es", "chat_es") if k in data_sources}
     loader = PackedStreamLoader(
-        tokenizer, seq_len=args.seq_len, sources=data_sources, weights=mix_weights, seed=data_seed
+        tokenizer,
+        seq_len=args.seq_len,
+        sources=data_sources,
+        weights=mix_weights,
+        seed=data_seed,
+        holdout_sources=holdout_srcs,
+        holdout_tail_rows=holdout_tail_rows,
     )
     prompt_stream: _PromptStream | None = (
         _PromptStream(data_sources["chat"][0], tokenizer, seed=data_seed + 5555)
@@ -1321,13 +1493,8 @@ def main() -> None:
                 last_log_tokens = tokens_seen
 
             if step % args.eval_interval == 0:
-                s_wt_ce, s_wt_kl, s_wt_ppl = evaluate_student(
-                    student, teacher, wt_val_blocks, args.batch_size, device, args.chunk_tokens
-                )
-                s_ch_ce, s_ch_kl, s_ch_ppl = evaluate_student(
-                    student, teacher, chat_val_blocks, args.batch_size, device, args.chunk_tokens
-                )
-                mean_kl = 0.5 * (s_wt_kl + s_ch_kl)
+                ev_m = eval_all_domains(student, teacher)
+                mean_kl = ev_m["mean_kl"]
                 lora_norms = [m.relative_lora_norm() for m in student.modules() if isinstance(m, SharedWeightLoRALinear)]
                 mean_lora = sum(lora_norms) / len(lora_norms) if lora_norms else 0.0
                 eval_samples: list[dict[str, str]] = []
@@ -1335,28 +1502,21 @@ def main() -> None:
                     ans = chat_sample(student, tokenizer, prompt_txt, device, max_new_tokens=60)
                     eval_samples.append({"tag": tag, "text": ans})
                 print(
-                    f"\n>>> [EVAL step {step}] wt_ppl={s_wt_ppl:.2f} (T={t_wt_ppl:.2f}, kl={s_wt_kl:.3f}) | "
-                    f"chat_ppl={s_ch_ppl:.2f} (T={t_ch_ppl:.2f}, kl={s_ch_kl:.3f}) | "
-                    f"mean_kl={mean_kl:.4f} | lora_rel={mean_lora:.3f}",
+                    f"\n>>> [EVAL step {step}] {format_eval_summary(ev_m, t_metrics)} | lora_rel={mean_lora:.3f}",
                     flush=True,
                 )
                 for item in eval_samples:
                     print(f"    [{item['tag']}] {item['text']}", flush=True)
                 print("", flush=True)
                 log_metric(
-                    {
-                        "type": "eval",
-                        "step": step,
-                        "tokens_m": round(tokens_seen / 1e6, 4),
-                        "elapsed_min": round((prior_elapsed + (time.perf_counter() - session_t0)) / 60.0, 2),
-                        "wt_ppl": round(s_wt_ppl, 4),
-                        "wt_kl": round(s_wt_kl, 4),
-                        "chat_ppl": round(s_ch_ppl, 4),
-                        "chat_kl": round(s_ch_kl, 4),
-                        "mean_kl": round(mean_kl, 4),
-                        "lora_rel": round(mean_lora, 4),
-                        "samples": eval_samples,
-                    }
+                    build_eval_record(
+                        step,
+                        tokens_seen,
+                        prior_elapsed + (time.perf_counter() - session_t0),
+                        ev_m,
+                        mean_lora,
+                        samples_list=eval_samples,
+                    )
                 )
 
                 if mean_kl < best_val_kl:
@@ -1394,28 +1554,11 @@ def main() -> None:
 
     # Final evaluation and checkpoint save (+ zero-VRAM CPU EMA Model Soup evaluation)
     total_elapsed = prior_elapsed + (time.perf_counter() - session_t0)
-    s_wt_ce, s_wt_kl, s_wt_ppl = evaluate_student(
-        student, teacher, wt_val_blocks, args.batch_size, device, args.chunk_tokens
-    )
-    s_ch_ce, s_ch_kl, s_ch_ppl = evaluate_student(
-        student, teacher, chat_val_blocks, args.batch_size, device, args.chunk_tokens
-    )
-    mean_kl = 0.5 * (s_wt_kl + s_ch_kl)
+    final_m = eval_all_domains(student, teacher)
+    mean_kl = final_m["mean_kl"]
     final_loras = [m.relative_lora_norm() for m in student.modules() if isinstance(m, SharedWeightLoRALinear)]
-    log_metric(
-        {
-            "type": "eval",
-            "step": step,
-            "tokens_m": round(tokens_seen / 1e6, 4),
-            "elapsed_min": round(total_elapsed / 60.0, 2),
-            "wt_ppl": round(s_wt_ppl, 4),
-            "wt_kl": round(s_wt_kl, 4),
-            "chat_ppl": round(s_ch_ppl, 4),
-            "chat_kl": round(s_ch_kl, 4),
-            "mean_kl": round(mean_kl, 4),
-            "lora_rel": round(sum(final_loras) / len(final_loras), 4) if final_loras else 0.0,
-        }
-    )
+    final_lora_rel = sum(final_loras) / len(final_loras) if final_loras else 0.0
+    log_metric(build_eval_record(step, tokens_seen, total_elapsed, final_m, final_lora_rel))
     save_checkpoint(
         latest_ckpt, student, optimizer, step, tokens_seen, total_elapsed, min(best_val_kl, mean_kl), args, projector=hidden_projector
     )
@@ -1425,17 +1568,18 @@ def main() -> None:
 
     if ema is not None and ema.num_updates >= 2:
         backup = ema.swap_into(student)
-        e_wt_ce, e_wt_kl, e_wt_ppl = evaluate_student(
-            student, teacher, wt_val_blocks, args.batch_size, device, args.chunk_tokens
-        )
-        e_ch_ce, e_ch_kl, e_ch_ppl = evaluate_student(
-            student, teacher, chat_val_blocks, args.batch_size, device, args.chunk_tokens
-        )
-        ema_mean_kl = 0.5 * (e_wt_kl + e_ch_kl)
+        ema_m = eval_all_domains(student, teacher)
+        ema_mean_kl = ema_m["mean_kl"]
         save_checkpoint(ema_ckpt, student, optimizer, step, tokens_seen, total_elapsed, ema_mean_kl, args, projector=hidden_projector)
+        ema_extra = ""
+        if "code_ppl" in ema_m:
+            ema_extra += f" | code_ppl={ema_m['code_ppl']:.2f} (raw={final_m['code_ppl']:.2f})"
+        if "es_ppl" in ema_m:
+            ema_extra += f" | es_ppl={ema_m['es_ppl']:.2f} (raw={final_m['es_ppl']:.2f})"
         print(
             f"\n>>> [CPU-EMA Model Soup ({ema.num_updates} updates)] "
-            f"wt_ppl={e_wt_ppl:.2f} (raw={s_wt_ppl:.2f}) | chat_ppl={e_ch_ppl:.2f} (raw={s_ch_ppl:.2f}) | "
+            f"wt_ppl={ema_m['wt_ppl']:.2f} (raw={final_m['wt_ppl']:.2f}) | "
+            f"chat_ppl={ema_m['chat_ppl']:.2f} (raw={final_m['chat_ppl']:.2f}){ema_extra} | "
             f"mean_kl={ema_mean_kl:.4f} (raw={mean_kl:.4f}) -> saved {ema_ckpt}",
             flush=True,
         )
@@ -1447,8 +1591,7 @@ def main() -> None:
 
     print(
         f"\n=== Finished at step {step} ({tokens_seen/1e6:.2f}M tokens, {total_elapsed/3600:.2f}h) ===\n"
-        f"WikiText-2 PPL={s_wt_ppl:.2f} (T={t_wt_ppl:.2f}, kl={s_wt_kl:.3f}) | "
-        f"SmolTalk PPL={s_ch_ppl:.2f} (T={t_ch_ppl:.2f}, kl={s_ch_kl:.3f}) | Mean KL={mean_kl:.4f} | Best KL={best_val_kl:.4f}\n"
+        f"{format_eval_summary(final_m, t_metrics)} | Best KL={best_val_kl:.4f}\n"
         f"Checkpoints: {latest_ckpt}, {best_ckpt}" + (f", {ema_ckpt}" if ema is not None and ema.num_updates >= 2 else ""),
         flush=True,
     )

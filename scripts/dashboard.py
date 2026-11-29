@@ -20,8 +20,8 @@ _V1_EVAL_RE = re.compile(
 )
 _OPD_RE = re.compile(r"\[OPD step\s+(\d+)\]\s+gen_toks=\s*(\d+)\s+\|\s+opd_jsd=([\d.]+)")
 _EMA_START_RE = re.compile(r"CPU-EMA=start@(\d+)%")
-_OPD_CFG_RE = re.compile(r"OPD=([^)]+\)|[^,]+)")
-_HID_CFG_RE = re.compile(r"Hid=([^)]+\)|[^,]+)")
+_OPD_CFG_RE = re.compile(r"OPD=([^,(]+(?:\([^)]*\))?)")
+_HID_CFG_RE = re.compile(r"Hid=([^,(]+(?:\([^)]*\))?)")
 _RIDGE_RE = re.compile(r"ridge-init hid:\s*([\d.]+)\s*->\s*([\d.]+)")
 _INIT_FROM_RE = re.compile(r"Inherited RRT architecture from\s+(\S+)")
 
@@ -135,6 +135,8 @@ def load_run_jsonl(metrics_path: Path) -> dict:
                                 "elapsed_min": rec.get("elapsed_min", 0.0),
                                 "wt_ppl": rec.get("wt_ppl"),
                                 "chat_ppl": rec.get("chat_ppl"),
+                                "code_ppl": rec.get("code_ppl"),
+                                "es_ppl": rec.get("es_ppl"),
                                 "mean_kl": rec.get("mean_kl"),
                                 "items": rec["samples"],
                             }
@@ -278,6 +280,181 @@ def enrich_opd_coords(events: dict, train_pts: list[dict]) -> dict:
     return out
 
 
+def _strip_common_stage_prefix(stage_ids: list[str]) -> tuple[str, list[str]]:
+    """Split stage IDs into (common_prefix, short_names) aligned on underscores."""
+    if len(stage_ids) <= 1:
+        return "", list(stage_ids)
+    parts_list = [sid.split("_") for sid in stage_ids]
+    common = 0
+    for idx in range(min(len(p) for p in parts_list) - 1):
+        if len({p[idx] for p in parts_list}) == 1:
+            common = idx + 1
+        else:
+            break
+    if common > 0:
+        prefix = "_".join(parts_list[0][:common])
+        tails = ["_".join(p[common:]) for p in parts_list]
+        return prefix, tails
+    return "", list(stage_ids)
+
+
+def _short_stage_label(stage_ids: list[str]) -> str:
+    """Format a compact human-readable label like 's1 -> s2_4b -> s2_long' by stripping common prefix."""
+    prefix, tails = _strip_common_stage_prefix(stage_ids)
+    if prefix:
+        return f"{prefix}: {' → '.join(tails)}"
+    return " → ".join(stage_ids)
+
+
+def stitch_pipeline_chain(
+    stages: list[tuple[str, dict, dict]],
+) -> tuple[dict, dict]:
+    """Stitch an arbitrary ordered chain of runs (e.g. S1 -> S2 -> S2_long) onto one continuous axis."""
+    if not stages:
+        return {"meta": {}, "train": [], "eval": [], "samples": []}, {
+            "opd": [],
+            "ema_start": None,
+            "ema_notes": [],
+            "opd_cfg": "",
+            "hid_cfg": "",
+            "ridge_init": None,
+            "init_from_dir": "",
+        }
+    if len(stages) == 1:
+        _, d0, ev0 = stages[0]
+        return d0, ev0
+
+    comb_train: list[dict] = []
+    comb_eval: list[dict] = []
+    comb_samples: list[dict] = []
+    comb_opd: list[dict] = []
+    ema_notes: list[str] = []
+    boundaries: list[dict] = []
+
+    step_off = 0
+    tok_off = 0.0
+    time_off = 0.0
+    last_meta: dict = {}
+    last_events: dict = {}
+    first_hid_cfg = ""
+
+    stage_ids_all = [s[0] for s in stages]
+    _, short_stage_names = _strip_common_stage_prefix(stage_ids_all)
+
+    for idx, (sid, sdata, sevents) in enumerate(stages):
+        st = sdata.get("train", [])
+        se = sdata.get("eval", [])
+        ss = sdata.get("samples", [])
+        sm = dict(sdata.get("meta", {}))
+        if sm:
+            last_meta = sm
+        last_events = sevents or {}
+        if not first_hid_cfg and last_events.get("hid_cfg"):
+            first_hid_cfg = last_events["hid_cfg"]
+
+        if idx > 0:
+            teacher_lbl = str(sm.get("teacher_model") or f"Stage {idx + 1}").split("/")[-1]
+            short_name = short_stage_names[idx] if idx < len(short_stage_names) else sid
+            boundaries.append(
+                {
+                    "step": step_off,
+                    "tokens_m": round(tok_off, 4),
+                    "elapsed_min": round(time_off, 2),
+                    "stage_max_hours": float(sm.get("max_hours") or 0.0),
+                    "stage_max_steps": int(sm.get("max_steps") or 0),
+                    "s2_max_hours": float(sm.get("max_hours") or 0.0),
+                    "s2_max_steps": int(sm.get("max_steps") or 0),
+                    "label": f"S{idx + 1}: {short_name} ({teacher_lbl})",
+                }
+            )
+
+        for p in st:
+            q = dict(p)
+            q["step"] = int(p.get("step", 0)) + step_off
+            q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
+            q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
+            comb_train.append(q)
+
+        for p in se:
+            q = dict(p)
+            q["step"] = int(p.get("step", 0)) + step_off
+            q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
+            q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
+            comb_eval.append(q)
+
+        for p in ss:
+            q = dict(p)
+            q["step"] = int(p.get("step", 0)) + step_off
+            q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
+            q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
+            comb_samples.append(q)
+
+        ev_enriched = enrich_opd_coords(last_events, st)
+        for p in ev_enriched.get("opd", []):
+            q = dict(p)
+            q["step"] = int(p["step"]) + step_off
+            q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
+            q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
+            comb_opd.append(q)
+
+        tag = f"S{idx + 1}"
+        for note in last_events.get("ema_notes", [])[-3:]:
+            ema_notes.append(f"[{tag}] {note}")
+
+        stage_max_step = max(
+            int(st[-1]["step"]) if st else 0,
+            int(se[-1]["step"]) if se else 0,
+        )
+        stage_max_tok = max(
+            float(st[-1]["tokens_m"]) if st else 0.0,
+            float(se[-1]["tokens_m"]) if se else 0.0,
+        )
+        stage_max_time = max(
+            float(st[-1]["elapsed_min"]) if st else 0.0,
+            float(se[-1]["elapsed_min"]) if se else 0.0,
+        )
+        step_off += stage_max_step
+        tok_off += stage_max_tok
+        time_off += stage_max_time
+
+    stage_ids = [s[0] for s in stages]
+    last_boundary = boundaries[-1]
+    prior_step_off = int(last_boundary["step"])
+    prior_time_h = float(last_boundary["elapsed_min"]) / 60.0
+    final_max_h = float(last_meta.get("max_hours") or 0.0)
+    final_max_s = int(last_meta.get("max_steps") or 0)
+    final_teacher = last_meta.get("teacher_model") or f"Stage {len(stages)}"
+
+    comb_meta = dict(last_meta)
+    comb_meta["model"] = f"{_short_stage_label(stage_ids)} ({final_teacher})"
+    if final_max_s > 0:
+        comb_meta["max_steps"] = prior_step_off + final_max_s
+        comb_meta["max_hours"] = round(prior_time_h + final_max_h, 3) if final_max_h > 0 else 0.0
+    else:
+        comb_meta["max_steps"] = 0
+        comb_meta["max_hours"] = round(prior_time_h + final_max_h, 3) if final_max_h > 0 else round(prior_time_h, 3)
+    comb_meta["stage_boundary"] = last_boundary
+    comb_meta["stage_boundaries"] = boundaries
+    comb_meta["stage_count"] = len(stages)
+
+    ema_start = None
+    for _, _, sev in reversed(stages):
+        if sev and sev.get("ema_start") is not None:
+            ema_start = sev["ema_start"]
+            break
+
+    comb_events = {
+        "opd": comb_opd,
+        "ema_start": ema_start,
+        "ema_notes": ema_notes[-8:],
+        "opd_cfg": last_events.get("opd_cfg", ""),
+        "hid_cfg": last_events.get("hid_cfg") or first_hid_cfg,
+        "ridge_init": last_events.get("ridge_init"),
+        "init_from_dir": stage_ids[-2],
+    }
+    return {"meta": comb_meta, "train": comb_train, "eval": comb_eval, "samples": comb_samples[-60:]}, comb_events
+
+
 def stitch_pipeline_runs(
     s1_data: dict,
     s2_data: dict,
@@ -287,96 +464,7 @@ def stitch_pipeline_runs(
     s2_id: str,
 ) -> tuple[dict, dict]:
     """Stitch Stage 1 and Stage 2 onto one continuous step / token / elapsed axis."""
-    s1_t = s1_data.get("train", [])
-    s1_e = s1_data.get("eval", [])
-    s1_s = s1_data.get("samples", [])
-    s1_m = dict(s1_data.get("meta", {}))
-
-    s2_t = s2_data.get("train", [])
-    s2_e = s2_data.get("eval", [])
-    s2_s = s2_data.get("samples", [])
-    s2_m = dict(s2_data.get("meta", {}))
-
-    step_off = max(
-        int(s1_t[-1]["step"]) if s1_t else 0,
-        int(s1_e[-1]["step"]) if s1_e else 0,
-    )
-    tok_off = max(
-        float(s1_t[-1]["tokens_m"]) if s1_t else 0.0,
-        float(s1_e[-1]["tokens_m"]) if s1_e else 0.0,
-    )
-    time_off = max(
-        float(s1_t[-1]["elapsed_min"]) if s1_t else 0.0,
-        float(s1_e[-1]["elapsed_min"]) if s1_e else 0.0,
-    )
-
-    comb_train = [dict(p) for p in s1_t]
-    for p in s2_t:
-        q = dict(p)
-        q["step"] = int(p.get("step", 0)) + step_off
-        q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
-        q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
-        comb_train.append(q)
-
-    comb_eval = [dict(p) for p in s1_e]
-    for p in s2_e:
-        q = dict(p)
-        q["step"] = int(p.get("step", 0)) + step_off
-        q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
-        q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
-        comb_eval.append(q)
-
-    comb_samples = [dict(p) for p in s1_s]
-    for p in s2_s:
-        q = dict(p)
-        q["step"] = int(p.get("step", 0)) + step_off
-        q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
-        q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
-        comb_samples.append(q)
-
-    s2_teacher = s2_m.get("teacher_model") or "Stage 2"
-    s2_max_h = float(s2_m.get("max_hours") or 0.0)
-    s2_max_s = int(s2_m.get("max_steps") or 0)
-    s1_actual_h = (time_off / 60.0) if time_off > 0 else float(s1_m.get("max_hours") or 0.0)
-    comb_meta = dict(s2_m or s1_m)
-    comb_meta["model"] = f"{s1_id} -> {s2_id} ({s2_teacher})"
-    if s2_max_s > 0:
-        comb_meta["max_steps"] = step_off + s2_max_s
-        comb_meta["max_hours"] = round(s1_actual_h + s2_max_h, 3) if s2_max_h > 0 else 0.0
-    else:
-        comb_meta["max_steps"] = 0
-        comb_meta["max_hours"] = round(s1_actual_h + s2_max_h, 3) if s2_max_h > 0 else round(s1_actual_h, 3)
-    comb_meta["stage_boundary"] = {
-        "step": step_off,
-        "tokens_m": round(tok_off, 4),
-        "elapsed_min": round(time_off, 2),
-        "s2_max_hours": s2_max_h,
-        "s2_max_steps": s2_max_s,
-        "label": f"Stage 2 ({s2_teacher.split('/')[-1]})",
-    }
-
-    s2_ev_enriched = enrich_opd_coords(s2_events, s2_t)
-    comb_opd = []
-    for p in s2_ev_enriched.get("opd", []):
-        q = dict(p)
-        q["step"] = int(p["step"]) + step_off
-        q["tokens_m"] = round(float(p.get("tokens_m", 0.0)) + tok_off, 4)
-        q["elapsed_min"] = round(float(p.get("elapsed_min", 0.0)) + time_off, 2)
-        comb_opd.append(q)
-
-    comb_events = {
-        "opd": comb_opd,
-        "ema_start": s2_events.get("ema_start") if s2_events.get("ema_start") is not None else s1_events.get("ema_start"),
-        "ema_notes": (
-            [f"[S1] {n}" for n in s1_events.get("ema_notes", [])[-2:]]
-            + [f"[S2] {n}" for n in s2_events.get("ema_notes", [])[-4:]]
-        ),
-        "opd_cfg": s2_events.get("opd_cfg", ""),
-        "hid_cfg": s2_events.get("hid_cfg") or s1_events.get("hid_cfg", ""),
-        "ridge_init": s2_events.get("ridge_init"),
-        "init_from_dir": s1_id,
-    }
-    return {"meta": comb_meta, "train": comb_train, "eval": comb_eval, "samples": comb_samples[-60:]}, comb_events
+    return stitch_pipeline_chain([(s1_id, s1_data, s1_events), (s2_id, s2_data, s2_events)])
 
 
 def read_log_tail(log_path: Path | None, max_lines: int = 35) -> list[str]:
@@ -434,9 +522,9 @@ def discover_runs(checkpoints_root: Path, default_dir: Path, compare_log: Path |
         runs.append(entry)
         jsonl_by_id[rid] = entry
 
-    # Detect Stage-2 runs initialized from an earlier Stage-1 run to expose stitched continuous pipelines
-    pipeline_entries: list[dict] = []
-    for entry in list(runs):
+    # Detect multi-stage chains (e.g. S1 -> S2_4B -> S2_LONG) via init_from_dir ancestry
+    parent_map: dict[str, str] = {}
+    for entry in runs:
         lp = Path(entry["log_path"]) if entry["log_path"] else None
         ev = parse_log_events(lp) if lp else {}
         parent_id = ev.get("init_from_dir", "")
@@ -445,16 +533,33 @@ def discover_runs(checkpoints_root: Path, default_dir: Path, compare_log: Path |
             if prefix in jsonl_by_id:
                 parent_id = prefix
         if parent_id and parent_id in jsonl_by_id and parent_id != entry["id"]:
-            pid = f"pipeline:{parent_id}+{entry['id']}"
+            parent_map[entry["id"]] = parent_id
+
+    pipeline_entries: list[dict] = []
+    for entry in list(runs):
+        rid = entry["id"]
+        if rid not in parent_map:
+            continue
+        chain = [rid]
+        visited = {rid}
+        cur = rid
+        while cur in parent_map and parent_map[cur] not in visited:
+            cur = parent_map[cur]
+            visited.add(cur)
+            chain.append(cur)
+        chain.reverse()
+        if len(chain) >= 2:
+            pid = f"pipeline:{'~'.join(chain)}"
             if pid not in seen_ids:
                 seen_ids.add(pid)
                 pipeline_entries.append(
                     {
                         "id": pid,
-                        "label": f"Pipeline {parent_id} → {entry['id']} (S1+S2)",
+                        "label": f"Pipeline {_short_stage_label(chain)} ({len(chain)} stages)",
                         "kind": "pipeline",
-                        "s1_id": parent_id,
-                        "s2_id": entry["id"],
+                        "stage_ids": chain,
+                        "s1_id": chain[0],
+                        "s2_id": chain[-1],
                         "metrics_path": entry["metrics_path"],
                         "log_path": entry["log_path"],
                         "mtime": entry["mtime"],
@@ -786,8 +891,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .kpi[data-help]:hover { border-color: #365077; cursor: help; }
   .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .kpi .val { font-size: 21px; font-weight: 700; margin-top: 4px; }
+  .kpi .val { font-size: 21px; font-weight: 700; margin-top: 4px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
   .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .kpi-delta { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 5px; }
+  .kpi-delta.good { color: var(--green); background: rgba(52, 211, 153, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); }
+  .kpi-delta.bad { color: var(--rose); background: rgba(251, 113, 133, 0.14); border: 1px solid rgba(251, 113, 133, 0.35); }
+  .kpi-delta.flat { color: var(--muted); background: rgba(148, 163, 184, 0.10); border: 1px solid rgba(148, 163, 184, 0.25); }
+  .best-tag { font-size: 10px; font-weight: 700; color: #052e16; background: var(--green); padding: 1px 5px; border-radius: 4px; }
   .help-q {
     display: inline-flex;
     align-items: center;
@@ -930,10 +1040,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="auto">Auto-follow latest</option>
       </select>
     </label>
-    <label data-help-title="Run de Comparación" data-help="Superpone otro experimento (como v1 de 10h o Etapa 1) en línea gris punteada para ver en directo cuánto más rápido converge el actual.">Compare
+    <label data-help-title="Run de Comparación" data-help="Superpone otro experimento (como v1 de 10h o Etapa 1) en línea gris punteada. Por defecto está en None para que cada gráfica ajuste su eje Y al 100% de tu run activo.">Compare
       <select id="cmp-select">
+        <option value="none" selected>None (Auto-fit Y)</option>
         <option value="default">v1 baseline (10h)</option>
-        <option value="none">None</option>
       </select>
     </label>
     <label data-help-title="Eje X" data-help="Cambia el eje horizontal entre pasos de optimizador (Step), millones de tokens vistos (Tokens M) o minutos transcurridos (Elapsed).">X-Axis
@@ -943,14 +1053,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="elapsed_min">Elapsed (min)</option>
       </select>
     </label>
-    <label data-help-title="Suavizado EMA" data-help="Aplica media móvil exponencial sobre las curvas ruidosas de entrenamiento (estilo TensorBoard/W&B). Usa los botones rápidos o el deslizador: OFF = valores exactos; 0.6–0.9 = tendencia limpia con los datos crudos tenues detrás.">Smooth
+    <label data-help-title="Suavizado EMA" data-help="Aplica media móvil exponencial sobre las curvas ruidosas de entrenamiento (estilo TensorBoard/W&B). Usa los botones rápidos o el deslizador: OFF = valores exactos; 0.75–0.9 = tendencia limpia con los datos crudos tenues detrás.">Smooth
       <span class="preset-group">
         <button type="button" class="preset-btn" data-smooth="0">OFF</button>
         <button type="button" class="preset-btn" data-smooth="0.5">0.5</button>
         <button type="button" class="preset-btn" data-smooth="0.8">0.8</button>
         <button type="button" class="preset-btn" data-smooth="0.9">0.9</button>
       </span>
-      <input id="smooth" type="range" min="0" max="0.95" step="0.05" value="0.6" /> <span id="smooth-val">0.60</span>
+      <input id="smooth" type="range" min="0" max="0.95" step="0.05" value="0.75" /> <span id="smooth-val">0.75</span>
     </label>
     <label data-help-title="Zoom de Rango / Cola" data-help="Recorta el inicio de las gráficas para inspeccionar el pulido final sin que el pico del paso 0 aplaste la escala. También puedes arrastrar horizontalmente sobre cualquier gráfica para hacer zoom libre (doble clic para restaurar).">Zoom
       <span class="preset-group">
@@ -1031,7 +1141,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="legend">
           <span><i class="swatch" style="background:#38bdf8"></i>Active KL/JSD</span>
           <span><i class="swatch" style="background:#a78bfa"></i>Active CE</span>
-          <span><i class="swatch" style="background:#64748b"></i>Compare KL (dashed)</span>
+          <span id="leg-train-cmp" style="display:none"><i class="swatch" style="background:#64748b"></i>Compare KL (dashed)</span>
           <button type="button" class="png-btn" data-export="c-train" title="Export high-DPI PNG">PNG</button>
         </div>
       </div>
@@ -1040,12 +1150,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-head">
-        <h2 id="h-val-kl" data-help-title="Validation KL Divergence" data-help="Divergencia KL exacta evaluada cada 200 pasos en bloques fijos de WikiText-2 (azul) y SmolTalk (ámbar), junto con su media (verde). Sirve para comprobar que mejora en ambos dominios a la vez.">Validation KL Divergence (lower = closer to Teacher) <span class="help-q">?</span></h2>
+        <h2 id="h-val-kl" data-help-title="Validation KL Divergence" data-help="Divergencia KL exacta evaluada en bloques fijos de WikiText-2 (azul), SmolTalk (ámbar), Python (morado, si aplica), Español (rojo, si aplica) y su media (verde). La línea punteada verde marca tu Paso 0 para ver cuándo mejoras tu punto de partida.">Validation KL Divergence (lower = closer to Teacher) <span class="help-q">?</span></h2>
         <div class="legend">
           <span><i class="swatch" style="background:#34d399"></i>Mean KL</span>
           <span><i class="swatch" style="background:#38bdf8"></i>WikiText KL</span>
           <span><i class="swatch" style="background:#fbbf24"></i>SmolTalk KL</span>
-          <span><i class="swatch" style="background:#64748b"></i>Compare Val KL</span>
+          <span id="leg-vkl-code" style="display:none"><i class="swatch" style="background:#c084fc"></i>Python KL</span>
+          <span id="leg-vkl-es" style="display:none"><i class="swatch" style="background:#fb7185"></i>Spanish KL</span>
+          <span id="leg-vkl-s0" style="display:none"><i class="swatch" style="background:rgba(52,211,153,0.45)"></i>Step-0 Ref</span>
+          <span id="leg-vkl-cmp" style="display:none"><i class="swatch" style="background:#64748b"></i>Compare Val KL</span>
           <button type="button" class="png-btn" data-export="c-val-kl" title="Export high-DPI PNG">PNG</button>
         </div>
       </div>
@@ -1054,12 +1167,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-head">
-        <h2 data-help-title="Validation Perplexity (PPL)" data-help="Perplejidad exp(CE) en WikiText-2 y SmolTalk comparada con la línea roja del Teacher. Cuanto más se acerquen ambas curvas a las referencias del Teacher, mayor calidad real del modelo comprimido.">Validation Perplexity (WikiText-2 &amp; SmolTalk) <span class="help-q">?</span></h2>
+        <h2 data-help-title="Validation Perplexity (PPL)" data-help="Perplejidad exp(CE) con doble eje Y: izquierda [L] para WikiText-2 (y Español si aplica), derecha [R] para SmolTalk (y Python si aplica), evitando que una escala aplaste a la otra.">Validation Perplexity (WikiText [L] &amp; SmolTalk [R]) <span class="help-q">?</span></h2>
         <div class="legend">
-          <span><i class="swatch" style="background:#38bdf8"></i>WikiText PPL</span>
-          <span><i class="swatch" style="background:#34d399"></i>SmolTalk PPL</span>
-          <span><i class="swatch" style="background:#fb7185"></i>Teacher WikiText</span>
-          <span><i class="swatch" style="background:#64748b"></i>Compare PPL</span>
+          <span><i class="swatch" style="background:#38bdf8"></i>WikiText [L]</span>
+          <span><i class="swatch" style="background:#34d399"></i>SmolTalk [R]</span>
+          <span id="leg-ppl-es" style="display:none"><i class="swatch" style="background:#fbbf24"></i>Spanish [L]</span>
+          <span id="leg-ppl-code" style="display:none"><i class="swatch" style="background:#c084fc"></i>Python [R]</span>
+          <span id="leg-ppl-teacher"><i class="swatch" style="background:#fb7185"></i>Teacher WT [L]</span>
+          <span id="leg-ppl-cmp" style="display:none"><i class="swatch" style="background:#64748b"></i>Compare [L]</span>
           <button type="button" class="png-btn" data-export="c-val-ppl" title="Export high-DPI PNG">PNG</button>
         </div>
       </div>
@@ -1068,10 +1183,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-head">
-        <h2 data-help-title="Hidden-State Alignment &amp; OPD JSD" data-help="Ámbar: error de alineación interna (coseno + norma relativa) entre capas del Student y del Teacher (13 capas en Etapa 1; 6 proyectores DSKD en Etapa 2). Morado/cian (solo Etapa 2): pérdida JSD de los rollouts On-Policy (OPD) parseados del .log.">Hidden-State Alignment &amp; Stage-2 OPD <span class="help-q">?</span></h2>
+        <h2 id="h-hid" data-help-title="Hidden-State Alignment &amp; OPD JSD" data-help="Ámbar [L]: error de alineación interna (coseno + norma relativa) entre capas del Student y del Teacher, con curva cruda tenue, media EMA y línea de tendencia. Rosa [R] (solo si OPD está activo): pérdida JSD de los rollouts On-Policy.">Hidden-State Alignment (DSKD) <span class="help-q">?</span></h2>
         <div class="legend">
-          <span><i class="swatch" style="background:#fbbf24"></i>Hidden Cosine+Norm</span>
-          <span id="leg-opd" style="display:none"><i class="swatch" style="background:#f472b6"></i>OPD Rollout JSD</span>
+          <span><i class="swatch" style="background:#fbbf24"></i>Hidden Cosine+Norm [L]</span>
+          <span id="leg-hid-trend" style="display:none"><i class="swatch" style="background:#fde68a"></i>Trend</span>
+          <span id="leg-opd" style="display:none"><i class="swatch" style="background:#f472b6"></i>OPD JSD [R]</span>
           <button type="button" class="png-btn" data-export="c-hid" title="Export high-DPI PNG">PNG</button>
         </div>
       </div>
@@ -1080,10 +1196,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-head">
-        <h2 data-help-title="Learning Rate &amp; LoRA Relative Norm" data-help="Morado: calendario del Learning Rate base (×1e4) en WSD (warmup → meseta estable → caída final). Verde: norma relativa media ||B·A|| / ||W|| de los adaptadores LoRA por capa compartida.">Learning Rate Schedule &amp; LoRA Relative Norm <span class="help-q">?</span></h2>
+        <h2 data-help-title="Learning Rate &amp; LoRA Relative Norm" data-help="Doble eje Y: Morado [L] = calendario del Learning Rate base (×1e4) en WSD. Verde [R] = norma relativa media ||B·A|| / ||W|| de los adaptadores LoRA con escala propia ajustada para ver su evolución real.">Learning Rate [L] &amp; LoRA Relative Norm [R] <span class="help-q">?</span></h2>
         <div class="legend">
-          <span><i class="swatch" style="background:#a78bfa"></i>Base LR (×1e4)</span>
-          <span><i class="swatch" style="background:#34d399"></i>Mean ||BA||/||W||</span>
+          <span><i class="swatch" style="background:#a78bfa"></i>Base LR (×1e4) [L]</span>
+          <span><i class="swatch" style="background:#34d399"></i>Mean ||BA||/||W|| [R]</span>
           <button type="button" class="png-btn" data-export="c-lr" title="Export high-DPI PNG">PNG</button>
         </div>
       </div>
@@ -1092,10 +1208,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-head">
-        <h2 data-help-title="Throughput &amp; Peak VRAM" data-help="Azul: velocidad efectiva en miles de tokens por segundo. Rojo: pico máximo de VRAM reservada por PyTorch (GB) sobre los 16 GB de tu RTX 4080.">Throughput (tok/s) &amp; Peak VRAM (GB) <span class="help-q">?</span></h2>
+        <h2 data-help-title="Throughput &amp; Peak VRAM" data-help="Doble eje Y: Azul [L] = velocidad efectiva en miles de tokens/segundo. Rojo [R] = pico máximo de VRAM reservada por PyTorch (GB) sobre los 16 GB de tu RTX 4080.">Throughput [L] &amp; Peak VRAM [R] <span class="help-q">?</span></h2>
         <div class="legend">
-          <span><i class="swatch" style="background:#38bdf8"></i>tok/s (÷1000)</span>
-          <span><i class="swatch" style="background:#fb7185"></i>Peak VRAM (GB)</span>
+          <span><i class="swatch" style="background:#38bdf8"></i>tok/s (÷1000) [L]</span>
+          <span><i class="swatch" style="background:#fb7185"></i>Peak VRAM (GB) [R]</span>
           <button type="button" class="png-btn" data-export="c-perf" title="Export high-DPI PNG">PNG</button>
         </div>
       </div>
@@ -1105,7 +1221,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="bottom-grid">
     <div class="samples-card">
-      <h2 data-help-title="Línea Temporal de Muestras Generadas" data-help="Respuestas deterministas a Q1 (HTTPS) y Q2 (Penicilina) guardadas en cada evaluación. Usa el deslizador o las flechas ◀ ▶ para viajar del Paso 0 al último checkpoint y ver en directo cómo el Student pasa de balbucear a responder como el Teacher.">Live Generation Samples (Timeline) <span class="help-q">?</span></h2>
+      <h2 data-help-title="Línea Temporal de Muestras Generadas" data-help="Respuestas deterministas a Q1 (HTTPS), Q2 (Penicilina), Q3 (Python) y Q4 (Español) guardadas en cada evaluación. Usa el deslizador o las flechas ◀ ▶ para viajar del Paso 0 al último checkpoint.">Live Generation Samples (Timeline) <span class="help-q">?</span></h2>
       <div id="teacher-box"></div>
       <div class="sample-nav" id="sample-nav" style="display:none" data-help-title="Deslizador de Evolución" data-help="Mueve la barra para comparar las respuestas en cualquier evaluación guardada. Con 'Auto-latest' activo salta solo a la evaluación más reciente; 'Ver todos' despliega el historial completo.">
         <button type="button" class="nav-btn" id="samp-prev">◀</button>
@@ -1146,9 +1262,9 @@ function t(es, en) {
 
 const HELP_EN = {
   'Selector de Run': ['Run Selector', 'Choose which experiment to view. "Auto-follow latest" tracks the newest run automatically, and "Pipeline S1 → S2" stitches Stage 1 and Stage 2 onto one continuous axis.'],
-  'Run de Comparación': ['Compare Baseline', 'Overlays another run (such as the 10h v1 baseline or Stage 1) as a dashed gray curve to compare convergence speed directly.'],
+  'Run de Comparación': ['Compare Baseline', 'Overlays another run (such as the 10h v1 baseline or Stage 1) as a dashed gray curve. Defaults to None so every chart auto-fits its Y-axis to the active run.'],
   'Eje X': ['X-Axis', 'Switch the horizontal axis between optimizer Steps, Millions of tokens seen, or Elapsed minutes.'],
-  'Suavizado EMA': ['EMA Smoothing', 'Applies exponential moving average smoothing to noisy training curves (TensorBoard/W&B style). Use quick presets or slider: OFF = exact values; 0.6–0.9 = clean trend with faint raw curve behind.'],
+  'Suavizado EMA': ['EMA Smoothing', 'Applies exponential moving average smoothing to noisy training curves (TensorBoard/W&B style). Use quick presets or slider: OFF = exact values; 0.75–0.9 = clean trend with faint raw curve behind.'],
   'Zoom de Rango / Cola': ['Range / Tail Zoom', 'Skip the early high-loss spike to inspect fine late-stage convergence (All / last 75% / 50% / 25%). You can also click-and-drag horizontally on any chart to zoom freely (double-click to reset).'],
   'Escala Logarítmica (Train)': ['Log Scale (Train)', 'Enables log-10 scale on training loss charts (KL/JSD, CE, Hidden Loss) to view both the steep initial drop and fine late-stage polishing clearly.'],
   'Escala Logarítmica (PPL)': ['Log Scale (PPL)', 'Uses log-10 Y-axis on Perplexity charts so early step-0 perplexity does not squash low converged values.'],
@@ -1159,21 +1275,21 @@ const HELP_EN = {
   'Inicio CPU-EMA': ['CPU-EMA Start', 'Point where zero-VRAM host RAM weight averaging (CPU-EMA / Model Soup) begins accumulating smoothed weights.'],
   'Fase WSD Decay': ['WSD Decay Phase', 'Point where Warmup-Stable-Decay transitions from constant LR into the final cosine cooldown (last 15% of training).'],
   'Semáforo de Salud Automático': ['Automatic Health Monitor', 'Continuously watches loss curves and GPU telemetry for NaN/Inf, loss spikes, plateaus, throughput drops, VRAM >95%, or temp >80°C, while summarizing recent convergence speed and OPD/DSKD/EMA status.'],
-  'Comparativa Exacta en los Mismos Tokens': ['Same-Token Baseline Delta', 'Linearly interpolates the comparison baseline at your exact current token count to show KL, CE, Val KL, and throughput deltas apples-to-apples.'],
+  'Comparativa Exacta en los Mismos Tokens': ['Run Progress & Same-Token Delta', 'When Compare=None, shows direct progress from Step 0 (Val KL, PPL, Python/ES KL, Train KL, Hid, and ★ BEST). When a baseline is selected, linearly interpolates it at your exact token count.'],
   'Step / Tokens': ['Step / Tokens', 'Completed optimizer steps and millions of tokens processed (each standard step processes 8,176 tokens: batch=4 × grad_accum=4 × seq=512).'],
   'Train Div / CE & Hid': ['Train Div / CE & Hid', 'Training losses averaged over the logging window: Div (KL or JSD) measures closeness to Teacher probabilities; CE is cross-entropy on text; hid is hidden-state alignment loss. Lower is better.'],
   'WikiText-2 Perplexity (PPL)': ['WikiText-2 Perplexity (PPL)', 'Encyclopedic English perplexity on fixed WikiText-2 blocks. Closer to Teacher reference means stronger general knowledge retention.'],
   'SmolTalk Perplexity (PPL)': ['SmolTalk Perplexity (PPL)', 'Conversational & instruction perplexity on fixed SmolTalk test blocks. Lower values balanced with WikiText-2 indicate strong chat fluency without overfitting.'],
-  'Val Mean KL & LoRA Norm': ['Val Mean KL & LoRA Norm', 'Mean forward KL divergence between Teacher and Student across WikiText-2 and SmolTalk (metric used to save best.pt; 0.0 = identical to Teacher). Below: mean ||B·A||/||W|| LoRA contribution.'],
-  'Throughput & Learning Rate': ['Throughput & Learning Rate', 'Effective training speed (tokens/second) and current base learning rate (LoRA, DoRA, and DSKD projectors train at 2× base LR).'],
+  'Val Mean KL & LoRA Norm': ['Val Mean KL & LoRA Norm', 'Mean forward KL divergence between Teacher and Student across active validation domains (metric used to save best.pt; 0.0 = identical to Teacher). Below: mean ||B·A||/||W|| LoRA contribution.'],
+  'Throughput & Learning Rate': ['Throughput & Learning Rate', 'Effective training speed (tokens/second) and current base learning rate (LoRA, DoRA, and DSKD projectors train at lora_lr_mult × base LR).'],
   'Telemetría RTX 4080 + Sparkline': ['GPU Telemetry + Sparkline', 'Live nvidia-smi reading and rolling history sparkline: Amber = Temp (°C), Cyan = Power (W), Rose = VRAM (GB).'],
   'Training Loss (KL/JSD & CE)': ['Training Loss (KL/JSD & CE)', 'Window-averaged training divergence KL/JSD (cyan) and cross-entropy CE (purple). Dashed gray overlays the comparison run. Drag horizontally to zoom; double-click to reset.'],
-  'Validation KL Divergence': ['Validation KL Divergence', 'Exact forward KL evaluated on fixed WikiText-2 (cyan), SmolTalk (amber), and their mean (green). Confirms balanced recovery across both domains.'],
-  'Validation Perplexity (PPL)': ['Validation Perplexity (PPL)', 'Perplexity exp(CE) on WikiText-2 and SmolTalk versus the dashed rose Teacher line.'],
-  'Hidden-State Alignment & OPD JSD': ['Hidden-State Alignment & Stage-2 OPD', 'Amber: cosine + relative-norm hidden alignment loss (13 same-arch taps in Stage 1; 6 Ridge-initialized DSKD projectors in Stage 2). Pink (Stage 2): On-Policy Distillation rollout JSD parsed from .log.'],
-  'Learning Rate & LoRA Relative Norm': ['Learning Rate & LoRA Relative Norm', 'Purple: base LR schedule (×1e4). Green: average ||B·A|| / ||W|| specialization norm across shared projections.'],
-  'Throughput & Peak VRAM': ['Throughput & Peak VRAM', 'Cyan: effective throughput in thousands of tokens/sec. Rose: peak PyTorch CUDA VRAM allocated (GB).'],
-  'Línea Temporal de Muestras Generadas': ['Live Generation Samples (Timeline)', 'Deterministic replies to Q1 (HTTPS) and Q2 (Penicillin) saved at each evaluation. Scrub the slider or use ◀ ▶ to watch quality improve from Step 0 to latest.'],
+  'Validation KL Divergence': ['Validation KL Divergence', 'Exact forward KL on fixed WikiText-2 (cyan), SmolTalk (amber), optional Python (purple) and Spanish (rose), and their mean (green). Dashed green reference marks Step-0 Mean KL.'],
+  'Validation Perplexity (PPL)': ['Validation Perplexity (PPL)', 'Dual Y-axis perplexity exp(CE): Left [L] for WikiText-2 (+ Spanish), Right [R] for SmolTalk (+ Python) so neither scale crushes the other.'],
+  'Hidden-State Alignment & OPD JSD': ['Hidden-State Alignment & OPD JSD', 'Amber [L]: cosine + relative-norm hidden alignment loss with faint raw series, EMA smoothing, and dashed linear trend. Pink [R] (only when OPD is active): On-Policy rollout JSD.'],
+  'Learning Rate & LoRA Relative Norm': ['Learning Rate & LoRA Relative Norm', 'Dual Y-axis: Purple [L] = base LR schedule (×1e4). Green [R] = average ||B·A|| / ||W|| LoRA norm with dedicated auto-fit scale.'],
+  'Throughput & Peak VRAM': ['Throughput & Peak VRAM', 'Dual Y-axis: Cyan [L] = throughput in thousands of tokens/sec. Rose [R] = peak PyTorch CUDA VRAM allocated (GB).'],
+  'Línea Temporal de Muestras Generadas': ['Live Generation Samples (Timeline)', 'Deterministic replies to Q1 (HTTPS), Q2 (Penicillin), Q3 (Python), and Q4 (Spanish) saved at each evaluation. Scrub the slider or use ◀ ▶ to watch quality evolve.'],
   'Deslizador de Evolución': ['Timeline Scrubber', 'Move the slider to inspect replies from any checkpoint. Auto-latest jumps to new evals; Show all expands the full history.'],
   'Log en Vivo': ['Live Training Log', 'Tail of the active run .log file with color-coded highlights for evaluations, OPD rollouts, DSKD Ridge init, checkpoints, and CPU-EMA promotions.'],
   'Checkpoints Guardados': ['Saved Checkpoints', 'Detected .pt checkpoint files on disk for the active run (best.pt, ema.pt, latest.pt) with file size (GB) and time since last write.'],
@@ -1199,28 +1315,72 @@ function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function formatTick(val, span) {
+  const av = Math.abs(val);
+  if (span < 0.015) return val.toFixed(4);
+  if (span < 0.15) return val.toFixed(3);
+  if (av >= 100) return val.toFixed(0);
+  if (av >= 10) return val.toFixed(1);
+  return val.toFixed(2);
+}
+
+function buildLinearTrend(pts, xKey, yKey, name, color, extra = {}) {
+  const clean = pts
+    .filter(p => p[xKey] !== undefined && p[yKey] !== undefined && p[yKey] !== null && Number.isFinite(Number(p[xKey])) && Number.isFinite(Number(p[yKey])))
+    .map(p => ({ x: Number(p[xKey]), y: Number(p[yKey]) }));
+  if (clean.length < 4) return null;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (const p of clean) {
+    sx += p.x; sy += p.y; sxx += p.x * p.x; sxy += p.x * p.y;
+  }
+  const n = clean.length;
+  const denom = n * sxx - sx * sx;
+  if (Math.abs(denom) < 1e-12) return null;
+  const slope = (n * sxy - sx * sy) / denom;
+  const intercept = (sy - slope * sx) / n;
+  const x0 = clean[0].x, x1 = clean[clean.length - 1].x;
+  return {
+    name,
+    color,
+    dashed: true,
+    width: 1.5,
+    skipTooltip: true,
+    pts: [
+      { x: x0, y: slope * x0 + intercept },
+      { x: x1, y: slope * x1 + intercept },
+    ],
+    ...extra,
+  };
+}
+
 function renderChartToCtx(ctx, W, H, seriesList, opts = {}, dragOverlay = null) {
-  const pad = { l: 54, r: 16, t: 12, b: 28 };
+  const hasRight = seriesList.some(s => s.yAxis === 'right' && (s.hline !== undefined || (s.pts && s.pts.length)));
+  const pad = { l: 56, r: hasRight ? 58 : 16, t: 14, b: 28 };
   const pw = W - pad.l - pad.r;
   const ph = H - pad.t - pad.b;
 
-  const useLog = !!opts.logY;
-  const transformY = v => (useLog ? Math.log10(Math.max(v, 1e-3)) : v);
+  const useLogL = !!opts.logY;
+  const useLogR = opts.logYR !== undefined ? !!opts.logYR : !!opts.logY;
+  const tYL = v => (useLogL ? Math.log10(Math.max(v, 1e-3)) : v);
+  const tYR = v => (useLogR ? Math.log10(Math.max(v, 1e-3)) : v);
 
-  let xs = [], ys = [];
+  let xs = [], ysL = [], ysR = [];
   for (const s of seriesList) {
+    const isR = s.yAxis === 'right';
+    const tFn = isR ? tYR : tYL;
+    const yBag = isR ? ysR : ysL;
     if (s.hline !== undefined) {
-      ys.push(transformY(s.hline));
+      if (!s.noScale) yBag.push(tFn(s.hline));
       continue;
     }
     for (const pt of s.pts) {
       if (pt.x !== null && pt.y !== null && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
         xs.push(pt.x);
-        ys.push(transformY(pt.y));
+        if (!s.noScale) yBag.push(tFn(pt.y));
       }
     }
   }
-  if (!xs.length) {
+  if (!xs.length || (!ysL.length && !ysR.length)) {
     ctx.fillStyle = '#64748b';
     ctx.font = '12px ui-sans-serif, system-ui';
     const isZoomed = state.customXRange !== null || state.zoomTail < 0.99;
@@ -1233,29 +1393,50 @@ function renderChartToCtx(ctx, W, H, seriesList, opts = {}, dragOverlay = null) 
 
   let xMin = Math.min(...xs), xMax = Math.max(...xs);
   if (xMax === xMin) { xMin = Math.max(0, xMin - 1); xMax += 1; }
-  let yMin = Math.min(...ys), yMax = Math.max(...ys);
-  if (yMax === yMin) { yMin -= 0.5; yMax += 0.5; }
-  const yPad = (yMax - yMin) * 0.08;
-  yMin -= yPad; yMax += yPad;
+
+  const makeBounds = (arr, isLog) => {
+    if (!arr.length) return [0, 1];
+    let lo = Math.min(...arr), hi = Math.max(...arr);
+    const nonNeg = !isLog && lo >= 0;
+    if (hi === lo) {
+      const bump = Math.max(Math.abs(lo) * 0.05, 1e-3);
+      lo -= bump; hi += bump;
+    }
+    const p = (hi - lo) * 0.09;
+    let yMin = lo - p;
+    if (nonNeg) yMin = Math.max(0, yMin);
+    return [yMin, hi + p];
+  };
+  const [yMinL, yMaxL] = makeBounds(ysL.length ? ysL : ysR, useLogL);
+  const [yMinR, yMaxR] = makeBounds(ysR.length ? ysR : ysL, useLogR);
 
   const toX = x => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
-  const toY = y => pad.t + ph - ((transformY(y) - yMin) / (yMax - yMin)) * ph;
+  const toYL = y => pad.t + ph - ((tYL(y) - yMinL) / (yMaxL - yMinL)) * ph;
+  const toYR = y => pad.t + ph - ((tYR(y) - yMinR) / (yMaxR - yMinR)) * ph;
 
   ctx.strokeStyle = '#1f2a3e';
   ctx.lineWidth = 1;
-  ctx.font = '11px ui-monospace, monospace';
-  ctx.fillStyle = '#8b9bb4';
+  ctx.font = '10.5px ui-monospace, monospace';
   const yTicks = 5;
+  const dispSpanL = useLogL ? (Math.pow(10, yMaxL) - Math.pow(10, yMinL)) : (yMaxL - yMinL);
+  const dispSpanR = useLogR ? (Math.pow(10, yMaxR) - Math.pow(10, yMinR)) : (yMaxR - yMinR);
   for (let i = 0; i <= yTicks; i++) {
     const frac = i / yTicks;
     const py = pad.t + ph * (1 - frac);
-    const val = yMin + (yMax - yMin) * frac;
-    const disp = useLog ? Math.pow(10, val) : val;
+    const valL = yMinL + (yMaxL - yMinL) * frac;
+    const dispL = useLogL ? Math.pow(10, valL) : valL;
     ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
-    const label = Math.abs(disp) >= 100 ? disp.toFixed(0) : (Math.abs(disp) >= 10 ? disp.toFixed(1) : disp.toFixed(2));
-    ctx.fillText(label, 6, py + 4);
+    ctx.fillStyle = hasRight ? (opts.leftColor || '#93c5fd') : '#8b9bb4';
+    ctx.fillText(formatTick(dispL, dispSpanL), 4, py + 3.5);
+    if (hasRight) {
+      const valR = yMinR + (yMaxR - yMinR) * frac;
+      const dispR = useLogR ? Math.pow(10, valR) : valR;
+      ctx.fillStyle = opts.rightColor || '#34d399';
+      ctx.fillText(formatTick(dispR, dispSpanR), pad.l + pw + 6, py + 3.5);
+    }
   }
   const xTicks = 5;
+  ctx.fillStyle = '#8b9bb4';
   for (let i = 0; i <= xTicks; i++) {
     const frac = i / xTicks;
     const px = pad.l + pw * frac;
@@ -1287,13 +1468,17 @@ function renderChartToCtx(ctx, W, H, seriesList, opts = {}, dragOverlay = null) 
   }
 
   for (const s of seriesList) {
+    const toY = s.yAxis === 'right' ? toYR : toYL;
     ctx.save();
     ctx.strokeStyle = s.color;
     ctx.lineWidth = s.width || 2;
+    if (s.alpha !== undefined) ctx.globalAlpha = s.alpha;
     if (s.dashed) ctx.setLineDash([5, 4]);
     if (s.hline !== undefined) {
       const py = toY(s.hline);
-      ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
+      if (py >= pad.t - 2 && py <= pad.t + ph + 2) {
+        ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
+      }
       ctx.restore();
       continue;
     }
@@ -1392,6 +1577,7 @@ function attachHover(canvasId) {
     const xVal = xMin + ((mx - pad.l) / pw) * (xMax - xMin);
     const lines = [`<strong>x = ${xVal >= 100 ? xVal.toFixed(0) : xVal.toFixed(2)}</strong>`];
     for (const s of seriesList) {
+      if (s.skipTooltip) continue;
       if (s.hline !== undefined) {
         lines.push(`<span style="color:${s.color}">●</span> ${escapeHtml(s.name)}: ${fmt(s.hline, 3)}`);
         continue;
@@ -1402,7 +1588,8 @@ function attachHover(canvasId) {
         const d = Math.abs(p.x - xVal);
         if (d < bestD) { bestD = d; best = p; }
       }
-      lines.push(`<span style="color:${s.color}">●</span> ${escapeHtml(s.name)}: ${fmt(best.y, 3)}`);
+      const digits = s.digits !== undefined ? s.digits : (Math.abs(best.y) < 1 && Math.abs(best.y) > 0 ? 4 : 3);
+      lines.push(`<span style="color:${s.color}">●</span> ${escapeHtml(s.name)}: ${fmt(best.y, digits)}`);
     }
     tip.innerHTML = lines.join('<br>');
     tip.style.left = (e.clientX + 14) + 'px';
@@ -1459,10 +1646,10 @@ function syncRunSelectors(runs, activeId, compareId) {
   runSel.value = (prevRun === 'auto' || runs.some(r => r.id === prevRun)) ? prevRun : 'auto';
 
   const cmpSel = document.getElementById('cmp-select');
-  const prevCmp = cmpSel.value || 'default';
-  cmpSel.innerHTML = '<option value="default">Default (v1 baseline)</option><option value="none">None</option>' +
+  const prevCmp = cmpSel.value || 'none';
+  cmpSel.innerHTML = '<option value="none">None (Auto-fit Y)</option><option value="default">v1 baseline (10h)</option>' +
     runs.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`).join('');
-  cmpSel.value = (prevCmp === 'default' || prevCmp === 'none' || runs.some(r => r.id === prevCmp)) ? prevCmp : 'default';
+  cmpSel.value = (prevCmp === 'none' || prevCmp === 'default' || runs.some(r => r.id === prevCmp)) ? prevCmp : 'none';
 }
 
 function renderBadges(meta, events) {
@@ -1487,14 +1674,16 @@ function renderBadges(meta, events) {
   if (events && events.ridge_init) {
     badges.push(`<span class="badge green">DSKD Ridge: ${fmt(events.ridge_init.before, 2)}→${fmt(events.ridge_init.after, 2)}</span>`);
   }
-  if (events && events.opd_cfg && events.opd_cfg !== 'OFF') {
+  if (events && events.opd_cfg && !String(events.opd_cfg).startsWith('OFF')) {
     const nOpd = (events.opd || []).length;
     badges.push(`<span class="badge purple">OPD: ${escapeHtml(events.opd_cfg)}${nOpd ? ` (${nOpd} rollouts)` : ''}</span>`);
   }
   if (events && events.ema_start !== null && events.ema_start !== undefined) {
     badges.push(`<span class="badge cyan">CPU-EMA @${Math.round(events.ema_start * 100)}%</span>`);
   }
-  if (meta.stage_boundary) {
+  if (meta.stage_boundaries && meta.stage_boundaries.length) {
+    badges.push(`<span class="badge cyan">Stitched (${meta.stage_count || (meta.stage_boundaries.length + 1)} stages)</span>`);
+  } else if (meta.stage_boundary) {
     badges.push(`<span class="badge cyan">Stitched S1→S2</span>`);
   }
   if (meta.params_str) {
@@ -1540,25 +1729,61 @@ function interpAtX(pts, xKey, yKey, targetX) {
 function renderDeltaBar(train, ev, cmpT, cmpE, cmpLabel) {
   const box = document.getElementById('delta-bar');
   const q = '<span class="help-q" style="margin-left:auto">?</span>';
-  if (!train.length || !cmpT.length) {
-    box.innerHTML = `<span style="color:var(--muted)">${t('Comparativa en los mismos tokens: selecciona un baseline en "Compare" o espera datos.', 'Same-token comparison: pick a baseline in "Compare" or wait for data.')}</span>${q}`;
+  if (!train.length && !ev.length) {
+    box.innerHTML = `<span style="color:var(--muted)">${t('Esperando primeros pasos para calcular progreso...', 'Waiting for initial steps to compute progress...')}</span>${q}`;
     return;
   }
-  const lastT = train[train.length - 1];
-  const curTok = Number(lastT.tokens_m || 0);
-  const chips = [`<span style="color:var(--muted);font-weight:600">${t('En', 'At')} ${fmt(curTok, 2)}M tok vs ${escapeHtml(cmpLabel)}:</span>`];
 
-  const makeChip = (label, cur, ref, lowerIsBetter = true, digits = 2, suffix = '') => {
-    if (ref === null || ref === undefined || !Number.isFinite(ref) || ref === 0) return '';
+  const makePctChip = (label, cur, ref, lowerIsBetter = true, digits = 3, suffix = '') => {
+    if (ref === null || ref === undefined || !Number.isFinite(ref) || Math.abs(ref) < 1e-12) return '';
     const diffPct = ((cur - ref) / Math.abs(ref)) * 100;
-    const good = lowerIsBetter ? (diffPct < -1.0) : (diffPct > 1.0);
-    const bad = lowerIsBetter ? (diffPct > 1.0) : (diffPct < -1.0);
+    const good = lowerIsBetter ? (diffPct < -0.5) : (diffPct > 0.5);
+    const bad = lowerIsBetter ? (diffPct > 0.5) : (diffPct < -0.5);
     const cls = good ? 'delta-good' : (bad ? 'delta-bad' : 'delta-flat');
     const sign = diffPct > 0 ? '+' : '';
     return `<span class="delta-chip"><span>${label}</span> <strong>${fmt(cur, digits)}${suffix}</strong> <span style="color:var(--muted)">vs ${fmt(ref, digits)}</span> <span class="${cls}">(${sign}${diffPct.toFixed(1)}%)</span></span>`;
   };
 
-  // Average last 3 points to avoid single-point jitter
+  // When Compare = None, show progress from Step 0 / start of run directly!
+  if (!cmpT.length) {
+    const chips = [`<span style="color:var(--muted);font-weight:600">${t('Progreso vs inicio del run:', 'Progress vs run start:')}</span>`];
+    if (ev.length >= 2) {
+      const e0 = ev[0];
+      const eL = ev[ev.length - 1];
+      let bestE = ev[0];
+      for (const e of ev) {
+        if (Number(e.mean_kl) < Number(bestE.mean_kl)) bestE = e;
+      }
+      const dKl = Number(eL.mean_kl) - Number(e0.mean_kl);
+      const klCls = dKl < -1e-4 ? 'delta-good' : (dKl > 1e-4 ? 'delta-bad' : 'delta-flat');
+      const bestTag = eL.step === bestE.step ? ' <span class="best-tag">★ BEST</span>' : '';
+      chips.push(`<span class="delta-chip"><span>Val KL</span> <strong>${fmt(eL.mean_kl, 4)}</strong> <span class="${klCls}">(${dKl >= 0 ? '+' : ''}${fmt(dKl, 4)})</span>${bestTag}</span>`);
+      chips.push(makePctChip('WT PPL', Number(eL.wt_ppl), Number(e0.wt_ppl), true, 2));
+      chips.push(makePctChip('Chat PPL', Number(eL.chat_ppl), Number(e0.chat_ppl), true, 2));
+      if (eL.code_kl !== undefined && e0.code_kl !== undefined) {
+        chips.push(makePctChip('Python KL', Number(eL.code_kl), Number(e0.code_kl), true, 3));
+      }
+      if (eL.es_kl !== undefined && e0.es_kl !== undefined) {
+        chips.push(makePctChip('ES KL', Number(eL.es_kl), Number(e0.es_kl), true, 3));
+      }
+    }
+    if (train.length >= 6) {
+      const head = train.slice(0, 3);
+      const tail = train.slice(-3);
+      const avgOf = (arr, k) => arr.reduce((a, b) => a + Number(b[k] || 0), 0) / arr.length;
+      chips.push(makePctChip('Train KL', avgOf(tail, 'kl'), avgOf(head, 'kl'), true, 3));
+      if (Number(tail[0].hid || 0) > 0 && Number(head[0].hid || 0) > 0) {
+        chips.push(makePctChip('Hid', avgOf(tail, 'hid'), avgOf(head, 'hid'), true, 4));
+      }
+    }
+    box.innerHTML = chips.filter(Boolean).join('') + q;
+    return;
+  }
+
+  const lastT = train[train.length - 1];
+  const curTok = Number(lastT.tokens_m || 0);
+  const chips = [`<span style="color:var(--muted);font-weight:600">${t('En', 'At')} ${fmt(curTok, 2)}M tok vs ${escapeHtml(cmpLabel)}:</span>`];
+
   const tail = train.slice(-3);
   const curKl = tail.reduce((a, b) => a + Number(b.kl || 0), 0) / tail.length;
   const curCe = tail.reduce((a, b) => a + Number(b.ce || 0), 0) / tail.length;
@@ -1568,18 +1793,18 @@ function renderDeltaBar(train, ev, cmpT, cmpE, cmpLabel) {
   const refCe = interpAtX(cmpT, 'tokens_m', 'ce', curTok);
   const refTps = interpAtX(cmpT, 'tokens_m', 'tps', curTok);
 
-  chips.push(makeChip('KL', curKl, refKl, true, 3));
-  chips.push(makeChip('CE', curCe, refCe, true, 3));
+  chips.push(makePctChip('KL', curKl, refKl, true, 3));
+  chips.push(makePctChip('CE', curCe, refCe, true, 3));
   const lastE = ev.length ? ev[ev.length - 1] : null;
   if (lastE && lastE.step > 0 && cmpE.length) {
     const refVkl = interpAtX(cmpE, 'tokens_m', 'mean_kl', Number(lastE.tokens_m || 0));
-    chips.push(makeChip('Val KL', Number(lastE.mean_kl), refVkl, true, 3));
+    chips.push(makePctChip('Val KL', Number(lastE.mean_kl), refVkl, true, 3));
   }
-  chips.push(makeChip(t('Vel', 'Speed'), curTps, refTps, false, 0, ' tok/s'));
+  chips.push(makePctChip(t('Vel', 'Speed'), curTps, refTps, false, 0, ' tok/s'));
   box.innerHTML = chips.filter(Boolean).join('') + q;
 }
 
-function renderHealthBanner(train, ev, gpu, events) {
+function renderHealthBanner(train, ev, gpu, events, meta = {}) {
   const box = document.getElementById('health-banner');
   const badge = document.getElementById('health-badge');
   const msg = document.getElementById('health-msg');
@@ -1607,7 +1832,8 @@ function renderHealthBanner(train, ev, gpu, events) {
       notes.push(t(`KL saltó a ${fmt(lastKl, 3)} (>2.4× mediana ${fmt(medKl, 3)}).`, `KL spiked to ${fmt(lastKl, 3)} (>2.4× median ${fmt(medKl, 3)}).`));
     }
 
-    const win = train.slice(-Math.min(train.length, 9));
+    // Use a wider convergence window (up to last 30 logged points = ~300 steps) to avoid false plateau alarms on WSD plateaus
+    const win = train.slice(-Math.min(train.length, 30));
     const headN = Math.max(1, Math.floor(win.length / 3));
     const avg = (arr, k) => arr.reduce((a, b) => a + Number(b[k] || 0), 0) / arr.length;
     const klStart = avg(win.slice(0, headN), 'kl');
@@ -1618,16 +1844,33 @@ function renderHealthBanner(train, ev, gpu, events) {
     const ceDrop = ceStart > 1e-6 ? ((ceStart - ceEnd) / ceStart) * 100 : 0;
     const spanSteps = win[win.length - 1].step - win[0].step;
 
-    if (train.length >= 10 && spanSteps >= 60 && klDrop < 2.5 && ceDrop < 1.5 && klEnd > 1.2) {
+    let beatStep0 = false;
+    let bestValKl = null;
+    if (ev.length >= 2) {
+      const step0Kl = Number(ev[0].mean_kl);
+      bestValKl = Math.min(...ev.map(e => Number(e.mean_kl)));
+      beatStep0 = bestValKl < step0Kl - 1e-4;
+      if (beatStep0) {
+        notes.push(t(`★ Mejor Val KL ${fmt(bestValKl, 4)} (< ${fmt(step0Kl, 4)} paso 0)`, `★ Best Val KL ${fmt(bestValKl, 4)} (< ${fmt(step0Kl, 4)} step 0)`));
+      }
+    }
+
+    const runHead = train.slice(0, Math.min(3, train.length));
+    const runTail = train.slice(-Math.min(3, train.length));
+    const overallKlDrop = avg(runHead, 'kl') > 1e-6 ? ((avg(runHead, 'kl') - avg(runTail, 'kl')) / avg(runHead, 'kl')) * 100 : 0;
+    const isWsd = meta && meta.lr_schedule === 'wsd';
+
+    if (train.length >= 25 && spanSteps >= 250 && klDrop < 0.5 && ceDrop < 0.5 && overallKlDrop < 3.0 && !beatStep0 && klEnd > 1.2) {
       if (level === 'ok') { level = 'warn'; label = t('Posible Plateau', 'Slow Progress'); }
       notes.push(t(
         `Descenso lento en últimos ${spanSteps} pasos (KL ${klDrop >= 0 ? '-' : '+'}${Math.abs(klDrop).toFixed(1)}%, CE ${ceDrop >= 0 ? '-' : '+'}${Math.abs(ceDrop).toFixed(1)}%).`,
         `Slow slope over last ${spanSteps} steps (KL ${klDrop >= 0 ? '-' : '+'}${Math.abs(klDrop).toFixed(1)}%, CE ${ceDrop >= 0 ? '-' : '+'}${Math.abs(ceDrop).toFixed(1)}%).`
       ));
     } else if (spanSteps > 0) {
+      const phaseTag = isWsd ? t('Meseta WSD', 'WSD plateau') : t('Convergiendo', 'Converging');
       notes.push(t(
-        `Convergiendo en últimos ${spanSteps} pasos: KL ${klDrop >= 0 ? '-' : '+'}${Math.abs(klDrop).toFixed(1)}% · CE ${ceDrop >= 0 ? '-' : '+'}${Math.abs(ceDrop).toFixed(1)}%`,
-        `Converging over last ${spanSteps} steps: KL ${klDrop >= 0 ? '-' : '+'}${Math.abs(klDrop).toFixed(1)}% · CE ${ceDrop >= 0 ? '-' : '+'}${Math.abs(ceDrop).toFixed(1)}%`
+        `${phaseTag}: Train KL ${overallKlDrop >= 0 ? '-' : '+'}${Math.abs(overallKlDrop).toFixed(1)}% desde inicio (últ. ${spanSteps} pasos: ${klDrop >= 0 ? '-' : '+'}${Math.abs(klDrop).toFixed(1)}%)`,
+        `${phaseTag}: Train KL ${overallKlDrop >= 0 ? '-' : '+'}${Math.abs(overallKlDrop).toFixed(1)}% since start (last ${spanSteps} steps: ${klDrop >= 0 ? '-' : '+'}${Math.abs(klDrop).toFixed(1)}%)`
       ));
     }
 
@@ -1723,13 +1966,18 @@ function computePhaseVlines(meta, events, train, xKey) {
   const mkS2 = document.getElementById('mk-stage2');
 
   const out = [];
-  const sb = meta.stage_boundary || null;
+  const allBoundaries = (meta.stage_boundaries && meta.stage_boundaries.length)
+    ? meta.stage_boundaries
+    : (meta.stage_boundary ? [meta.stage_boundary] : []);
+  const sb = allBoundaries.length ? allBoundaries[allBoundaries.length - 1] : null;
   let pctS2 = 0;
-  if (sb) {
-    const sbVal = Number(sb[xKey] || 0);
-    if (sbVal > 0) {
-      out.push({ x: sbVal, label: sb.label || 'Stage 2', color: '#38bdf8' });
+  for (const b of allBoundaries) {
+    const bVal = Number(b[xKey] || 0);
+    if (bVal > 0) {
+      out.push({ x: bVal, label: b.label || 'Next Stage', color: '#38bdf8' });
     }
+  }
+  if (sb) {
     if (mkS2) {
       if (meta.max_steps > 0 && sb.step > 0) {
         pctS2 = Math.max(2, Math.min(95, (sb.step / meta.max_steps) * 100));
@@ -1827,12 +2075,15 @@ function renderSamplesTimeline(samples) {
 
   const toShow = allChk.checked ? samples.slice().reverse() : [cur];
   sBox.className = '';
-  sBox.innerHTML = toShow.map(s =>
-    `<div class="sample-item">` +
-    `<div class="sample-meta">Step ${s.step} · ${fmt(s.tokens_m, 2)}M tok · ${fmt(s.elapsed_min, 1)}m · wt_ppl=${fmt(s.wt_ppl, 2)} · chat_ppl=${fmt(s.chat_ppl, 2)} · mean_kl=${fmt(s.mean_kl, 4)}</div>` +
-    s.items.map(it => `<div class="q-line"><span class="q-tag">[${escapeHtml(it.tag)}]</span>${escapeHtml(it.text)}</div>`).join('') +
-    `</div>`
-  ).join('');
+  sBox.innerHTML = toShow.map(s => {
+    const extraMeta =
+      (s.code_ppl !== null && s.code_ppl !== undefined ? ` · code_ppl=${fmt(s.code_ppl, 2)}` : '') +
+      (s.es_ppl !== null && s.es_ppl !== undefined ? ` · es_ppl=${fmt(s.es_ppl, 2)}` : '');
+    return `<div class="sample-item">` +
+      `<div class="sample-meta">Step ${s.step} · ${fmt(s.tokens_m, 2)}M tok · ${fmt(s.elapsed_min, 1)}m · wt_ppl=${fmt(s.wt_ppl, 2)} · chat_ppl=${fmt(s.chat_ppl, 2)}${extraMeta} · mean_kl=${fmt(s.mean_kl, 4)}</div>` +
+      s.items.map(it => `<div class="q-line"><span class="q-tag">[${escapeHtml(it.tag)}]</span>${escapeHtml(it.text)}</div>`).join('') +
+      `</div>`;
+  }).join('');
 }
 
 function syncSmoothPresets(alpha) {
@@ -1951,9 +2202,17 @@ async function copyMarkdownSummary() {
     `| Train KL/JSD · CE · Hid | \`${lastT ? fmt(lastT.kl, 3) : '—'}\` · \`${lastT ? fmt(lastT.ce, 3) : '—'}\` · \`${lastT ? fmt(lastT.hid, 4) : '—'}\` |`,
     `| Val WikiText-2 PPL | **${lastE ? fmt(lastE.wt_ppl, 2) : '—'}** (Teacher: ${meta.teacher_wt_ppl ? fmt(meta.teacher_wt_ppl, 2) : '—'}) |`,
     `| Val SmolTalk PPL | **${lastE ? fmt(lastE.chat_ppl, 2) : '—'}** (Teacher: ${meta.teacher_chat_ppl ? fmt(meta.teacher_chat_ppl, 2) : '—'}) |`,
+  ];
+  if (lastE && lastE.code_ppl !== undefined) {
+    lines.push(`| Val Python Code PPL · KL | **${fmt(lastE.code_ppl, 2)}** · \`${fmt(lastE.code_kl, 4)}\` (Teacher: ${meta.teacher_code_ppl ? fmt(meta.teacher_code_ppl, 2) : '—'}) |`);
+  }
+  if (lastE && lastE.es_ppl !== undefined) {
+    lines.push(`| Val Spanish PPL · KL | **${fmt(lastE.es_ppl, 2)}** · \`${fmt(lastE.es_kl, 4)}\` (Teacher: ${meta.teacher_es_ppl ? fmt(meta.teacher_es_ppl, 2) : '—'}) |`);
+  }
+  lines.push(
     `| Val Mean KL | **${lastE ? fmt(lastE.mean_kl, 4) : '—'}** |`,
     `| Throughput · Peak VRAM | ${lastT ? Math.round(lastT.tps).toLocaleString() : '—'} tok/s · ${lastT ? fmt(lastT.vram_gb, 2) : '—'} GB |`,
-  ];
+  );
   if (events.ridge_init) {
     lines.push(`| DSKD Ridge Init | \`${fmt(events.ridge_init.before, 2)} -> ${fmt(events.ridge_init.after, 2)}\` |`);
   }
@@ -2085,19 +2344,71 @@ function render() {
   document.getElementById('prog-right').textContent = rightTxt;
 
   const phaseVlines = computePhaseVlines(meta, events, train, xKey);
-  renderHealthBanner(train, ev, gpu, events);
+  renderHealthBanner(train, ev, gpu, events, meta);
   renderDeltaBar(train, ev, cmpT, cmpE, cmpLabel);
+
+  const firstE = ev.length ? ev[0] : null;
+  let bestE = firstE;
+  for (const e of ev) {
+    if (bestE && Number(e.mean_kl) < Number(bestE.mean_kl)) bestE = e;
+  }
+  const makeDeltaBadge = (cur, ref, digits = 2, lowerIsBetter = true) => {
+    if (cur === null || cur === undefined || ref === null || ref === undefined || !Number.isFinite(Number(cur)) || !Number.isFinite(Number(ref))) return '';
+    const diff = Number(cur) - Number(ref);
+    if (Math.abs(diff) < Math.pow(10, -digits) * 0.5) return `<span class="kpi-delta flat">0</span>`;
+    const isGood = lowerIsBetter ? (diff < 0) : (diff > 0);
+    const sign = diff > 0 ? '+' : '';
+    return `<span class="kpi-delta ${isGood ? 'good' : 'bad'}">${sign}${diff.toFixed(digits)}</span>`;
+  };
 
   document.getElementById('k-step').textContent = lastT ? lastT.step.toLocaleString() : '—';
   document.getElementById('k-tok').textContent = lastT ? `${fmt(lastT.tokens_m, 2)}M tokens` : '—';
-  document.getElementById('k-kl').textContent = lastT ? `${fmt(lastT.kl, 3)} / ${fmt(lastT.ce, 3)}` : '—';
-  document.getElementById('k-ce').textContent = lastT ? `hid=${fmt(lastT.hid, 4)}` : '—';
-  document.getElementById('k-wt').textContent = lastE ? fmt(lastE.wt_ppl, 2) : '—';
-  document.getElementById('k-wt-sub').textContent = meta.teacher_wt_ppl ? `Teacher: ${fmt(meta.teacher_wt_ppl, 2)}` : '—';
-  document.getElementById('k-chat').textContent = lastE ? fmt(lastE.chat_ppl, 2) : '—';
-  document.getElementById('k-chat-sub').textContent = meta.teacher_chat_ppl ? `Teacher: ${fmt(meta.teacher_chat_ppl, 2)}` : '—';
-  document.getElementById('k-vkl').textContent = lastE ? fmt(lastE.mean_kl, 4) : '—';
-  document.getElementById('k-lora').textContent = lastE && lastE.lora_rel ? `LoRA ||BA||/||W|| = ${fmt(lastE.lora_rel, 3)}` : '—';
+
+  if (lastT) {
+    const tTail = train.slice(-Math.min(5, train.length));
+    const avgKl = tTail.reduce((a, b) => a + Number(b.kl || 0), 0) / tTail.length;
+    const avgCe = tTail.reduce((a, b) => a + Number(b.ce || 0), 0) / tTail.length;
+    const avgHid = tTail.reduce((a, b) => a + Number(b.hid || 0), 0) / tTail.length;
+    const tHead = train.slice(0, Math.min(3, train.length));
+    const headKl = tHead.reduce((a, b) => a + Number(b.kl || 0), 0) / tHead.length;
+    const headHid = tHead.reduce((a, b) => a + Number(b.hid || 0), 0) / tHead.length;
+    const klBadge = train.length >= 6 ? makeDeltaBadge(avgKl, headKl, 2, true) : '';
+    document.getElementById('k-kl').innerHTML = `${fmt(avgKl, 3)} / ${fmt(avgCe, 3)} ${klBadge}`;
+    const hidDelta = (train.length >= 6 && headHid > 0) ? ` (${avgHid - headHid >= 0 ? '+' : ''}${(avgHid - headHid).toFixed(4)} vs s1)` : '';
+    document.getElementById('k-ce').textContent = `hid=${fmt(avgHid, 4)}${hidDelta}`;
+  } else {
+    document.getElementById('k-kl').textContent = '—';
+    document.getElementById('k-ce').textContent = '—';
+  }
+
+  if (lastE) {
+    const wtDelta = (firstE && ev.length > 1) ? makeDeltaBadge(lastE.wt_ppl, firstE.wt_ppl, 2, true) : '';
+    document.getElementById('k-wt').innerHTML = `${fmt(lastE.wt_ppl, 2)} ${wtDelta}`;
+    document.getElementById('k-wt-sub').textContent = meta.teacher_wt_ppl ? `Teacher: ${fmt(meta.teacher_wt_ppl, 2)}` : '—';
+
+    const chDelta = (firstE && ev.length > 1) ? makeDeltaBadge(lastE.chat_ppl, firstE.chat_ppl, 2, true) : '';
+    document.getElementById('k-chat').innerHTML = `${fmt(lastE.chat_ppl, 2)} ${chDelta}`;
+    document.getElementById('k-chat-sub').textContent = meta.teacher_chat_ppl ? `Teacher: ${fmt(meta.teacher_chat_ppl, 2)}` : '—';
+
+    const vklDelta = (firstE && ev.length > 1) ? makeDeltaBadge(lastE.mean_kl, firstE.mean_kl, 4, true) : '';
+    const isBest = bestE && ev.length > 1 && lastE.step === bestE.step && Number(bestE.mean_kl) < Number(firstE.mean_kl);
+    const bestHtml = isBest ? `<span class="best-tag">★ BEST</span>` : '';
+    document.getElementById('k-vkl').innerHTML = `${fmt(lastE.mean_kl, 4)} ${vklDelta} ${bestHtml}`;
+    const bestSub = (bestE && ev.length > 1 && !isBest) ? ` · best ${fmt(bestE.mean_kl, 4)} @${bestE.step}` : '';
+    const loraPart = lastE.lora_rel ? `LoRA=${fmt(lastE.lora_rel, 4)}` : '';
+    const extraDom =
+      (lastE.code_kl !== undefined ? ` · Py=${fmt(lastE.code_kl, 3)}` : '') +
+      (lastE.es_kl !== undefined ? ` · ES=${fmt(lastE.es_kl, 3)}` : '');
+    document.getElementById('k-lora').textContent = `${loraPart}${extraDom}${bestSub}` || '—';
+  } else {
+    document.getElementById('k-wt').textContent = '—';
+    document.getElementById('k-wt-sub').textContent = meta.teacher_wt_ppl ? `Teacher: ${fmt(meta.teacher_wt_ppl, 2)}` : '—';
+    document.getElementById('k-chat').textContent = '—';
+    document.getElementById('k-chat-sub').textContent = meta.teacher_chat_ppl ? `Teacher: ${fmt(meta.teacher_chat_ppl, 2)}` : '—';
+    document.getElementById('k-vkl').textContent = '—';
+    document.getElementById('k-lora').textContent = '—';
+  }
+
   document.getElementById('k-tps').textContent = lastT ? `${Math.round(lastT.tps).toLocaleString()} tok/s` : '—';
   document.getElementById('k-lr').textContent = lastT ? `LR: ${Number(lastT.lr).toExponential(2)}` : '—';
   document.getElementById('k-gpu').textContent = gpu.temp_c !== undefined ? `${gpu.temp_c}°C · ${Math.round(gpu.power_w)}W` : '—';
@@ -2111,52 +2422,96 @@ function render() {
     buildSeries(trainV, xKey, 'kl', alpha, `${d.active_run_id} KL/JSD`, '#38bdf8'),
     buildSeries(trainV, xKey, 'ce', alpha, `${d.active_run_id} CE`, '#a78bfa'),
   ];
-  if (cmpTCapped.length) trainSeries.push(buildSeries(cmpTCapped, xKey, 'kl', alpha, `${cmpLabel} KL`, '#64748b', { dashed: true, width: 1.5 }));
+  const showTrainCmp = cmpTCapped.length > 0;
+  document.getElementById('leg-train-cmp').style.display = showTrainCmp ? 'inline-flex' : 'none';
+  if (showTrainCmp) trainSeries.push(buildSeries(cmpTCapped, xKey, 'kl', alpha, `${cmpLabel} KL`, '#64748b', { dashed: true, width: 1.5 }));
   drawChart('c-train', trainSeries, { logY: logTrain, vlines: phaseVlines });
 
+  const hasCodeKl = evV.some(p => p.code_kl !== undefined && p.code_kl !== null);
+  const hasEsKl = evV.some(p => p.es_kl !== undefined && p.es_kl !== null);
+  document.getElementById('leg-vkl-code').style.display = hasCodeKl ? 'inline-flex' : 'none';
+  document.getElementById('leg-vkl-es').style.display = hasEsKl ? 'inline-flex' : 'none';
   const valKlSeries = [
-    buildSeries(evV, xKey, 'mean_kl', 0, 'Mean KL', '#34d399', { dots: true }),
-    buildSeries(evV, xKey, 'wt_kl', 0, 'WikiText KL', '#38bdf8', { width: 1.6 }),
-    buildSeries(evV, xKey, 'chat_kl', 0, 'SmolTalk KL', '#fbbf24', { width: 1.6 }),
+    buildSeries(evV, xKey, 'mean_kl', 0, 'Mean KL', '#34d399', { dots: true, digits: 4 }),
+    buildSeries(evV, xKey, 'wt_kl', 0, 'WikiText KL', '#38bdf8', { width: 1.6, digits: 4 }),
+    buildSeries(evV, xKey, 'chat_kl', 0, 'SmolTalk KL', '#fbbf24', { width: 1.6, digits: 4 }),
   ];
-  if (cmpECapped.length && !(d.compare_is_legacy && xKey === 'elapsed_min')) {
+  if (hasCodeKl) valKlSeries.push(buildSeries(evV, xKey, 'code_kl', 0, 'Python KL', '#c084fc', { width: 1.6, digits: 4 }));
+  if (hasEsKl) valKlSeries.push(buildSeries(evV, xKey, 'es_kl', 0, 'Spanish KL', '#fb7185', { width: 1.6, digits: 4 }));
+  const showStep0Ref = firstE && evV.length > 1 && Number.isFinite(Number(firstE.mean_kl)) && !meta.stage_boundary;
+  document.getElementById('leg-vkl-s0').style.display = showStep0Ref ? 'inline-flex' : 'none';
+  if (showStep0Ref) {
+    valKlSeries.push({ name: 'Step-0 Mean KL', color: '#34d399', alpha: 0.45, hline: Number(firstE.mean_kl), dashed: true, width: 1.2, noScale: true });
+  }
+  const showValCmp = cmpECapped.length > 0 && !(d.compare_is_legacy && xKey === 'elapsed_min');
+  document.getElementById('leg-vkl-cmp').style.display = showValCmp ? 'inline-flex' : 'none';
+  if (showValCmp) {
     valKlSeries.push(buildSeries(cmpECapped, xKey, 'mean_kl', 0, `${cmpLabel} Val KL`, '#64748b', { dashed: true, width: 1.5 }));
   }
   drawChart('c-val-kl', valKlSeries, { vlines: phaseVlines });
 
-  const evPpl = (!logY && evV.length > 2) ? evV.filter(p => p.step > 0) : evV;
+  const dropStep0Ppl = !logY && evV.length > 2 && evV[0].step === 0 && Number(evV[0].wt_ppl || 0) > Number(evV[1].wt_ppl || 1) * 3.0;
+  const evPpl = dropStep0Ppl ? evV.filter(p => p.step > 0) : evV;
+  const hasCodePpl = evPpl.some(p => p.code_ppl !== undefined && p.code_ppl !== null);
+  const hasEsPpl = evPpl.some(p => p.es_ppl !== undefined && p.es_ppl !== null);
+  document.getElementById('leg-ppl-code').style.display = hasCodePpl ? 'inline-flex' : 'none';
+  document.getElementById('leg-ppl-es').style.display = hasEsPpl ? 'inline-flex' : 'none';
   const valPplSeries = [
-    buildSeries(evPpl, xKey, 'wt_ppl', 0, 'WikiText PPL', '#38bdf8', { dots: true }),
-    buildSeries(evPpl, xKey, 'chat_ppl', 0, 'SmolTalk PPL', '#34d399', { dots: true }),
+    buildSeries(evPpl, xKey, 'wt_ppl', 0, 'WikiText PPL [L]', '#38bdf8', { dots: true, digits: 2 }),
+    buildSeries(evPpl, xKey, 'chat_ppl', 0, 'SmolTalk PPL [R]', '#34d399', { dots: true, digits: 2, yAxis: 'right' }),
   ];
-  if (meta.teacher_wt_ppl) valPplSeries.push({ name: 'Teacher WikiText', color: '#fb7185', hline: meta.teacher_wt_ppl, dashed: true, width: 1.5 });
-  if (cmpECapped.length && !(d.compare_is_legacy && xKey === 'elapsed_min')) {
-    const cmpPplPts = (!logY && cmpECapped.length > 2) ? cmpECapped.filter(p => p.step > 0) : cmpECapped;
-    const cmpKey = cmpPplPts.some(p => p.wt_ppl !== undefined) ? 'wt_ppl' : 'val_ppl';
-    valPplSeries.push(buildSeries(cmpPplPts, xKey, cmpKey, 0, `${cmpLabel} PPL`, '#64748b', { dashed: true, width: 1.5 }));
+  if (hasEsPpl) valPplSeries.push(buildSeries(evPpl, xKey, 'es_ppl', 0, 'Spanish PPL [L]', '#fbbf24', { dots: true, digits: 2 }));
+  if (hasCodePpl) valPplSeries.push(buildSeries(evPpl, xKey, 'code_ppl', 0, 'Python PPL [R]', '#c084fc', { dots: true, digits: 2, yAxis: 'right' }));
+  if (meta.teacher_wt_ppl) valPplSeries.push({ name: 'Teacher WT [L]', color: '#fb7185', hline: meta.teacher_wt_ppl, dashed: true, width: 1.4, noScale: !logY });
+  const legPplT = document.getElementById('leg-ppl-teacher');
+  if (legPplT) {
+    legPplT.innerHTML = `<i class="swatch" style="background:#fb7185"></i>Teacher WT${meta.teacher_wt_ppl ? ` (${fmt(meta.teacher_wt_ppl, 2)})` : ''} [L]`;
   }
-  drawChart('c-val-ppl', valPplSeries, { logY, vlines: phaseVlines });
+  if (meta.teacher_chat_ppl) valPplSeries.push({ name: 'Teacher Chat [R]', color: '#34d399', alpha: 0.45, hline: meta.teacher_chat_ppl, dashed: true, width: 1.2, yAxis: 'right', noScale: !logY });
+  document.getElementById('leg-ppl-cmp').style.display = showValCmp ? 'inline-flex' : 'none';
+  if (showValCmp) {
+    const cmpPplPts = (!logY && cmpECapped.length > 2 && Number(cmpECapped[0].wt_ppl || cmpECapped[0].val_ppl || 0) > Number(cmpECapped[1].wt_ppl || cmpECapped[1].val_ppl || 1) * 3.0)
+      ? cmpECapped.filter(p => p.step > 0)
+      : cmpECapped;
+    const cmpKey = cmpPplPts.some(p => p.wt_ppl !== undefined) ? 'wt_ppl' : 'val_ppl';
+    valPplSeries.push(buildSeries(cmpPplPts, xKey, cmpKey, 0, `${cmpLabel} PPL [L]`, '#64748b', { dashed: true, width: 1.5 }));
+  }
+  drawChart('c-val-ppl', valPplSeries, { logY, vlines: phaseVlines, leftColor: '#38bdf8', rightColor: '#34d399' });
 
-  const hidSeries = [buildSeries(trainV, xKey, 'hid', alpha, 'Hidden Alignment Loss', '#fbbf24')];
+  const hidSeries = [buildSeries(trainV, xKey, 'hid', alpha, 'Hidden Alignment Loss [L]', '#fbbf24', { digits: 4 })];
+  const hidTrend = buildLinearTrend(trainV, xKey, 'hid', 'Hid Trend', '#fde68a', { alpha: 0.7 });
+  const legHidTrend = document.getElementById('leg-hid-trend');
+  if (hidTrend) {
+    legHidTrend.style.display = 'inline-flex';
+    hidSeries.push(hidTrend);
+  } else {
+    legHidTrend.style.display = 'none';
+  }
   const legOpd = document.getElementById('leg-opd');
   const opdPts = inWindow(events.opd || []);
+  const opdEnabled = (opdPts.length && opdPts.some(p => p[xKey] !== undefined)) || (events.opd_cfg && !String(events.opd_cfg).startsWith('OFF'));
+  const hHid = document.getElementById('h-hid');
   if (opdPts.length && opdPts.some(p => p[xKey] !== undefined)) {
     legOpd.style.display = 'inline-flex';
-    hidSeries.push(buildSeries(opdPts, xKey, 'opd_jsd', alpha, 'OPD Rollout JSD', '#f472b6', { dots: true, width: 1.7 }));
+    hidSeries.push(buildSeries(opdPts, xKey, 'opd_jsd', alpha, 'OPD Rollout JSD [R]', '#f472b6', { dots: true, width: 1.7, yAxis: 'right' }));
+    if (hHid) hHid.innerHTML = 'Hidden-State Alignment [L] &amp; Stage-2 OPD [R] <span class="help-q">?</span>';
   } else {
     legOpd.style.display = 'none';
+    const hidTag = (events.hid_cfg && events.hid_cfg !== 'OFF') ? events.hid_cfg : 'DSKD';
+    const opdTag = opdEnabled ? 'OPD ready' : 'OPD OFF';
+    if (hHid) hHid.innerHTML = `Hidden-State Alignment (${escapeHtml(hidTag)} · ${opdTag}) <span class="help-q">?</span>`;
   }
-  drawChart('c-hid', hidSeries, { logY: logTrain, vlines: phaseVlines });
+  drawChart('c-hid', hidSeries, { logY: logTrain, vlines: phaseVlines, leftColor: '#fbbf24', rightColor: '#f472b6' });
 
   drawChart('c-lr', [
-    buildSeries(trainV.map(p => ({ ...p, lr_scaled: p.lr * 1e4 })), xKey, 'lr_scaled', 0, 'Base LR (×1e-4)', '#a78bfa'),
-    buildSeries(evV, xKey, 'lora_rel', 0, 'LoRA ||BA||/||W||', '#34d399', { dots: true }),
-  ], { vlines: phaseVlines });
+    buildSeries(trainV.map(p => ({ ...p, lr_scaled: p.lr * 1e4 })), xKey, 'lr_scaled', 0, 'Base LR (×1e-4) [L]', '#a78bfa', { digits: 3 }),
+    buildSeries(evV, xKey, 'lora_rel', 0, 'LoRA ||BA||/||W|| [R]', '#34d399', { dots: true, yAxis: 'right', digits: 4 }),
+  ], { vlines: phaseVlines, leftColor: '#a78bfa', rightColor: '#34d399' });
 
   drawChart('c-perf', [
-    buildSeries(trainV.map(p => ({ ...p, ktps: p.tps / 1000 })), xKey, 'ktps', alpha, 'Throughput (k tok/s)', '#38bdf8'),
-    buildSeries(trainV, xKey, 'vram_gb', 0, 'Peak VRAM (GB)', '#fb7185', { width: 1.6 }),
-  ], { vlines: phaseVlines });
+    buildSeries(trainV.map(p => ({ ...p, ktps: p.tps / 1000 })), xKey, 'ktps', alpha, 'Throughput (k tok/s) [L]', '#38bdf8', { digits: 2 }),
+    buildSeries(trainV, xKey, 'vram_gb', 0, 'Peak VRAM (GB) [R]', '#fb7185', { width: 1.6, yAxis: 'right', digits: 2 }),
+  ], { vlines: phaseVlines, leftColor: '#38bdf8', rightColor: '#fb7185' });
 
   const tBox = document.getElementById('teacher-box');
   if (meta.teacher_samples && meta.teacher_samples.length) {
@@ -2175,7 +2530,7 @@ function render() {
 async function poll() {
   try {
     const runId = document.getElementById('run-select').value || 'auto';
-    const cmpId = document.getElementById('cmp-select').value || 'default';
+    const cmpId = document.getElementById('cmp-select').value || 'none';
     const url = `/api/data?run=${encodeURIComponent(runId)}&compare=${encodeURIComponent(cmpId)}`;
     const res = await fetch(url, { cache: 'no-store' });
     state.data = await res.json();
@@ -2355,16 +2710,16 @@ def make_handler(metrics_path: Path, compare_log: Path | None, checkpoints_root:
 
     def _load_by_entry(entry: dict, by_id: dict[str, dict]) -> tuple[dict, dict, list[tuple[str, Path]]]:
         if entry["kind"] == "pipeline":
-            s1_e = by_id[entry["s1_id"]]
-            s2_e = by_id[entry["s2_id"]]
-            s1_d = load_run_jsonl(Path(s1_e["metrics_path"]))
-            s2_d = load_run_jsonl(Path(s2_e["metrics_path"]))
-            s1_ev = _load_events(Path(s1_e["log_path"]) if s1_e["log_path"] else None)
-            s2_ev = _load_events(Path(s2_e["log_path"]) if s2_e["log_path"] else None)
-            stitched_data, stitched_events = stitch_pipeline_runs(
-                s1_d, s2_d, s1_ev, s2_ev, entry["s1_id"], entry["s2_id"]
-            )
-            ckpt_dirs = [("S1", Path(s1_e["dir"])), ("S2", Path(s2_e["dir"]))]
+            stage_ids = entry.get("stage_ids") or [entry["s1_id"], entry["s2_id"]]
+            stages: list[tuple[str, dict, dict]] = []
+            ckpt_dirs: list[tuple[str, Path]] = []
+            for idx, sid in enumerate(stage_ids):
+                se = by_id[sid]
+                sd = load_run_jsonl(Path(se["metrics_path"]))
+                sev = _load_events(Path(se["log_path"]) if se["log_path"] else None)
+                stages.append((sid, sd, sev))
+                ckpt_dirs.append((f"S{idx + 1}", Path(se["dir"])))
+            stitched_data, stitched_events = stitch_pipeline_chain(stages)
             return stitched_data, stitched_events, ckpt_dirs
 
         p = Path(entry["metrics_path"])
@@ -2403,7 +2758,7 @@ def make_handler(metrics_path: Path, compare_log: Path | None, checkpoints_root:
             if parsed.path == "/api/data":
                 qs = parse_qs(parsed.query)
                 req_run = qs.get("run", ["auto"])[0]
-                req_cmp = qs.get("compare", ["default"])[0]
+                req_cmp = qs.get("compare", ["none"])[0]
 
                 runs = discover_runs(root_dir, default_dir, compare_log)
                 by_id = {r["id"]: r for r in runs}
